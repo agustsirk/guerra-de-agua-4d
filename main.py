@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Las Traes: Guerra de Agua 4D — Versión Completa (Fix Display KMSDRM R36 Ultra)
-==============================================================================
-• Renderizado a lienzo interno 720x720 sin pygame.SCALED (evita pantalla negra
-  en KMSDRM / ArkOS en R36 Ultra y RK3326).
-• Registro automático de diagnósticos y errores en log.txt.
+Las Traes: Guerra de Agua 4D — Multijugador Wi-Fi LAN (1, 2 o 3 R36 Ultra)
+==========================================================================
+• Un solo mundo 3D unificado (X, Y, Z) 100% CPU en Pygame (sin GPU)
+• Multijugador Wi-Fi LAN automático (Host + hasta 2 clientes R36 Ultra):
+  cada consola elige libremente cualquiera de las 8 cámaras + PIXEL/3D!
+• 20 modos de juego, 4 mapas JSON, Búnkeres 0/4, POW, armas H/S, Tanque H2O-001 y RTS.
 """
 
 import os
 import sys
 import traceback
+from typing import Optional
 import pygame
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,22 +28,27 @@ from engine.world3d import World3D
 from game.hud import ArcadeHUD
 from game.input_mgr import InputManager
 from game.modes import GAME_MODES
+from game.net_lan import LanClient, LanHost, apply_world_snapshot
 from game.save_mgr import SaveManager
 from game.sound import RetroSound
 
 
 class GuerraAgua4DGame:
     STATE_TITLE = "TITLE"
+    STATE_LOBBY = "LOBBY"
     STATE_PLAYING = "PLAYING"
     STATE_PAUSED = "PAUSED"
     STATE_GAMEOVER = "GAMEOVER"
+
+    NET_SOLO = 0
+    NET_HOST = 1
+    NET_JOIN = 2
 
     def __init__(self, headless: bool = False) -> None:
         pygame.mixer.pre_init(22050, -16, 1, 1024)
         pygame.init()
         pygame.display.set_caption("Las Traes: Guerra de Agua 4D")
 
-        # En consola portátil (ArkOS/KMSDRM sin DISPLAY X11): pantalla completa nativa SIN pygame.SCALED!
         is_console = (not headless) and (not os.environ.get("DISPLAY")) and (not os.environ.get("WAYLAND_DISPLAY"))
         if headless:
             self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
@@ -54,7 +61,6 @@ class GuerraAgua4DGame:
         else:
             self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
 
-        # Lienzo interno exacto 720x720 (si la pantalla ya es 720x720, blit directo sin reescalado)
         self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
         self.clock = pygame.time.Clock()
 
@@ -72,10 +78,16 @@ class GuerraAgua4DGame:
         self.map_idx = next((i for i, m in enumerate(self.map_registry.maps) if m.map_id == "patio_escolar"), 0)
         self.mode_idx = 0
 
+        self.net_option = self.NET_SOLO
+        self.lan_host: Optional[LanHost] = None
+        self.lan_client: Optional[LanClient] = None
+        self.local_id = 0
+        self._pending_client_rts: Optional[dict] = None
+
         self.world = World3D(
             self.map_registry.maps[self.map_idx],
             mode=GAME_MODES[self.mode_idx],
-            play_sfx=self.sound.play,
+            play_sfx=self._play_and_sync_sfx,
         )
         self.camera = CameraController()
         self.renderer = HybridRenderer(self.sprites, self.map_registry)
@@ -93,6 +105,37 @@ class GuerraAgua4DGame:
         if not headless:
             self.sound.start_music()
 
+    def _play_and_sync_sfx(self, name: str) -> None:
+        self.sound.play(name)
+        if self.lan_host is not None:
+            self.lan_host.queue_sfx(name)
+
+    def _close_network(self) -> None:
+        if self.lan_host is not None:
+            self.lan_host.close()
+            self.lan_host = None
+        if self.lan_client is not None:
+            self.lan_client.close()
+            self.lan_client = None
+        self.local_id = 0
+
+    def _enter_selected_mode(self) -> None:
+        self._close_network()
+        if self.net_option == self.NET_SOLO:
+            self.local_id = 0
+            self._start_round()
+        elif self.net_option == self.NET_HOST:
+            self.local_id = 0
+            self.lan_host = LanHost()
+            self.world.set_human_ids([0])
+            self.state = self.STATE_LOBBY
+            self.sound.play("camera")
+        elif self.net_option == self.NET_JOIN:
+            self.local_id = 1
+            self.lan_client = LanClient()
+            self.state = self.STATE_LOBBY
+            self.sound.play("camera")
+
     def switch_map(self, delta: int) -> None:
         if not self.map_registry.maps:
             return
@@ -105,12 +148,39 @@ class GuerraAgua4DGame:
         self.world.set_mode(GAME_MODES[self.mode_idx])
         self.sound.play("camera")
 
+    def _sync_client_map_mode(self, map_id: str, mode_idx: int) -> None:
+        if 0 <= mode_idx < len(GAME_MODES) and mode_idx != self.mode_idx:
+            self.mode_idx = mode_idx
+            self.world.set_mode(GAME_MODES[self.mode_idx])
+        if map_id != self.world.map_def.map_id:
+            found = next((i for i, m in enumerate(self.map_registry.maps) if m.map_id == map_id), None)
+            if found is not None:
+                self.map_idx = found
+                self.world.load_map(self.map_registry.maps[found])
+
     def _start_round(self) -> None:
         self.last_new_record = False
         self.world.reset_round()
+        human_ids = [0] + (self.lan_host.connected_ids if self.lan_host is not None else [])
+        self.world.set_human_ids(human_ids)
         self.state = self.STATE_PLAYING
-        self.sound.play("tag")
+        self._play_and_sync_sfx("tag")
         self.sound.start_music()
+        if self.lan_host is not None:
+            self.lan_host.broadcast_state(self.world, self.state, self.world.map_def.map_id, self.mode_idx, force=True)
+
+    def _trigger_rts(self, kind: str, rally=None) -> None:
+        if self.lan_client is not None:
+            self._pending_client_rts = {"k": kind, "r": rally}
+            return
+        if kind == "ally":
+            self.world.spawn_rts_ally()
+        elif kind == "turret":
+            self.world.spawn_rts_turret()
+        elif kind == "attack":
+            self.world.set_rts_order("ATACAR", rally=rally)
+        elif kind == "follow":
+            self.world.set_rts_order("SEGUIR")
 
     def _map_mouse_to_canvas(self, pos):
         dw, dh = self.display.get_size()
@@ -143,7 +213,10 @@ class GuerraAgua4DGame:
                     continue
 
                 if self.state == self.STATE_TITLE:
-                    if ev.key in (pygame.K_LEFT, pygame.K_a):
+                    if ev.key in (pygame.K_l, pygame.K_x):
+                        self.net_option = (self.net_option + 1) % 3
+                        self.sound.play("camera")
+                    elif ev.key in (pygame.K_LEFT, pygame.K_a):
                         self.switch_mode(-1)
                     elif ev.key in (pygame.K_RIGHT, pygame.K_d):
                         self.switch_mode(1)
@@ -152,9 +225,25 @@ class GuerraAgua4DGame:
                     elif ev.key in (pygame.K_DOWN, pygame.K_s):
                         self.switch_map(1)
                     elif ev.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_j):
-                        self._start_round()
+                        self._enter_selected_mode()
                     elif ev.key == pygame.K_ESCAPE:
                         return False
+
+                elif self.state == self.STATE_LOBBY:
+                    if ev.key == pygame.K_ESCAPE:
+                        self._close_network()
+                        self.state = self.STATE_TITLE
+                    elif self.lan_host is not None:
+                        if ev.key in (pygame.K_LEFT, pygame.K_a):
+                            self.switch_mode(-1)
+                        elif ev.key in (pygame.K_RIGHT, pygame.K_d):
+                            self.switch_mode(1)
+                        elif ev.key in (pygame.K_UP, pygame.K_w):
+                            self.switch_map(-1)
+                        elif ev.key in (pygame.K_DOWN, pygame.K_s):
+                            self.switch_map(1)
+                        elif ev.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_j):
+                            self._start_round()
 
                 elif self.state == self.STATE_PLAYING:
                     if pygame.K_1 <= ev.key <= pygame.K_8:
@@ -167,13 +256,13 @@ class GuerraAgua4DGame:
                         self.camera.toggle_style()
                         self.sound.play("camera")
                     elif ev.key == pygame.K_u:
-                        self.world.spawn_rts_ally()
+                        self._trigger_rts("ally")
                     elif ev.key == pygame.K_i:
-                        self.world.spawn_rts_turret()
+                        self._trigger_rts("turret")
                     elif ev.key == pygame.K_q and self.camera.is_rts:
-                        self.world.set_rts_order("ATACAR")
+                        self._trigger_rts("attack")
                     elif ev.key == pygame.K_v:
-                        self.world.set_rts_order("SEGUIR")
+                        self._trigger_rts("follow")
                     elif ev.key in (pygame.K_ESCAPE, pygame.K_p):
                         self.state = self.STATE_PAUSED
 
@@ -186,21 +275,26 @@ class GuerraAgua4DGame:
                     elif ev.key == pygame.K_TAB:
                         self.camera.toggle_style()
                         self.sound.play("camera")
-                    elif ev.key == pygame.K_r:
+                    elif ev.key == pygame.K_r and self.lan_client is None:
                         self._start_round()
                     elif ev.key == pygame.K_q:
+                        self._close_network()
                         self.state = self.STATE_TITLE
 
                 elif self.state == self.STATE_GAMEOVER:
-                    if ev.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_j):
+                    if ev.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_j) and self.lan_client is None:
                         self._start_round()
                     elif ev.key in (pygame.K_ESCAPE, pygame.K_q):
+                        self._close_network()
                         self.state = self.STATE_TITLE
 
             if ev.type == pygame.JOYBUTTONDOWN:
                 b = ev.button
                 if self.state == self.STATE_TITLE:
-                    if b == 4:
+                    if b == 2:  # Botón X: cambiar SOLO / HOST / UNIRSE WIFI
+                        self.net_option = (self.net_option + 1) % 3
+                        self.sound.play("camera")
+                    elif b == 4:
                         self.switch_mode(-1)
                     elif b == 5:
                         self.switch_mode(1)
@@ -209,7 +303,22 @@ class GuerraAgua4DGame:
                     elif b == 7:
                         self.switch_map(1)
                     elif b in (0, 1, 9):
-                        self._start_round()
+                        self._enter_selected_mode()
+                elif self.state == self.STATE_LOBBY:
+                    if b == 1:  # Botón B: cancelar
+                        self._close_network()
+                        self.state = self.STATE_TITLE
+                    elif self.lan_host is not None:
+                        if b == 4:
+                            self.switch_mode(-1)
+                        elif b == 5:
+                            self.switch_mode(1)
+                        elif b == 6:
+                            self.switch_map(-1)
+                        elif b == 7:
+                            self.switch_map(1)
+                        elif b in (0, 9):
+                            self._start_round()
                 elif self.state == self.STATE_PLAYING:
                     if b == 4:
                         self.camera.cycle(-1)
@@ -223,12 +332,15 @@ class GuerraAgua4DGame:
                     elif b == 9:
                         self.state = self.STATE_PAUSED
                     elif self.camera.is_rts and b == 2:
-                        self.world.spawn_rts_ally()
+                        self._trigger_rts("ally")
                     elif self.camera.is_rts and b == 3:
-                        self.world.spawn_rts_turret()
+                        self._trigger_rts("turret")
                 elif self.state == self.STATE_PAUSED:
                     if b in (0, 9):
                         self.state = self.STATE_PLAYING
+                    elif b == 1:
+                        self._close_network()
+                        self.state = self.STATE_TITLE
                     elif b == 4:
                         self.camera.cycle(-1)
                     elif b == 5:
@@ -236,36 +348,93 @@ class GuerraAgua4DGame:
                     elif b in (6, 8):
                         self.camera.toggle_style()
                 elif self.state == self.STATE_GAMEOVER:
-                    if b in (0, 1, 7, 9):
+                    if b in (0, 1, 7, 9) and self.lan_client is None:
                         self._start_round()
                     elif b in (6, 8):
+                        self._close_network()
                         self.state = self.STATE_TITLE
 
-            if ev.type == pygame.JOYHATMOTION and self.state == self.STATE_TITLE:
-                hx, hy = ev.value
-                if hx < 0:
-                    self.switch_mode(-1)
-                elif hx > 0:
-                    self.switch_mode(1)
-                elif hy > 0:
-                    self.switch_map(-1)
-                elif hy < 0:
-                    self.switch_map(1)
+            if ev.type == pygame.JOYHATMOTION and self.state in (self.STATE_TITLE, self.STATE_LOBBY):
+                if self.state == self.STATE_TITLE or self.lan_host is not None:
+                    hx, hy = ev.value
+                    if hx < 0:
+                        self.switch_mode(-1)
+                    elif hx > 0:
+                        self.switch_mode(1)
+                    elif hy > 0:
+                        self.switch_map(-1)
+                    elif hy < 0:
+                        self.switch_map(1)
 
         return True
 
     def update(self, dt: float) -> None:
         self.elapsed += dt
-        if self.state == self.STATE_TITLE:
-            self.camera.update(dt, self.world)
+
+        # --- Actualización de red LAN ---
+        if self.lan_host is not None:
+            self.lan_host.poll(
+                self.world.map_def.name,
+                GAME_MODES[self.mode_idx].name,
+                self.state,
+                self.world.map_def.map_id,
+                self.mode_idx,
+            )
+            self.world.set_human_ids([0] + self.lan_host.connected_ids)
+
+        if self.lan_client is not None:
+            msg = self.lan_client.poll()
+            if self.lan_client.player_id is not None:
+                self.local_id = self.lan_client.player_id
+            if msg is not None:
+                if msg.get("t") == "WELCOME":
+                    self._sync_client_map_mode(msg["mp"], int(msg["mi"]))
+                    if msg.get("st") == self.STATE_PLAYING:
+                        self.state = self.STATE_PLAYING
+                elif msg.get("t") == "SNAP":
+                    self._sync_client_map_mode(msg["mp"], int(msg["mi"]))
+                    rem_st, _, _, sfx_list = apply_world_snapshot(self.world, msg)
+                    for sfx_name in sfx_list:
+                        self.sound.play(sfx_name)
+                    if rem_st in (self.STATE_PLAYING, self.STATE_LOBBY, self.STATE_GAMEOVER):
+                        if self.state != self.STATE_PAUSED:
+                            self.state = rem_st
+
+        # --- Estados de juego ---
+        if self.state in (self.STATE_TITLE, self.STATE_LOBBY):
+            self.camera.update(dt, self.world, local_id=self.local_id)
+            if self.lan_host is not None:
+                self.lan_host.broadcast_state(self.world, self.state, self.world.map_def.map_id, self.mode_idx)
+            return
+
+        if self.state == self.STATE_GAMEOVER:
+            if self.lan_host is not None:
+                self.lan_host.broadcast_state(self.world, self.state, self.world.map_def.map_id, self.mode_idx)
             return
 
         if self.state != self.STATE_PLAYING:
             return
 
+        # Cliente LAN: envía su entrada al Host y mueve su propia cámara independiente
+        if self.lan_client is not None:
+            me = self.world.players[max(0, min(len(self.world.players) - 1, self.local_id))]
+            cmd, rts_pan = self.inputs.read_command(dt, me, self.camera)
+            self.lan_client.send_command(cmd, self._pending_client_rts)
+            self._pending_client_rts = None
+            self.world.elapsed += dt
+            self.camera.update(dt, self.world, rts_pan, local_id=self.local_id)
+            return
+
+        # Solo o Host LAN: corre la simulación autoritativa 3D
         cmd, rts_pan = self.inputs.read_command(dt, self.world.players[0], self.camera)
-        self.world.update(dt, cmd)
-        self.camera.update(dt, self.world, rts_pan)
+        remote_cmds = None
+        if self.lan_host is not None:
+            remote_cmds, rts_actions = self.lan_host.consume_client_commands()
+            for ra in rts_actions:
+                self._trigger_rts(ra.get("k", ""), rally=ra.get("r"))
+
+        self.world.update(dt, cmd, remote_cmds=remote_cmds)
+        self.camera.update(dt, self.world, rts_pan, local_id=0)
 
         if self.world.round_over:
             p1 = self.world.players[0]
@@ -280,8 +449,11 @@ class GuerraAgua4DGame:
             )
             self.state = self.STATE_GAMEOVER
 
+        if self.lan_host is not None:
+            self.lan_host.broadcast_state(self.world, self.state, self.world.map_def.map_id, self.mode_idx)
+
     def render(self) -> None:
-        self.renderer.render_world(self.screen, self.world, self.camera)
+        self.renderer.render_world(self.screen, self.world, self.camera, local_id=self.local_id)
 
         if self.state == self.STATE_TITLE:
             md = GAME_MODES[self.mode_idx]
@@ -295,15 +467,36 @@ class GuerraAgua4DGame:
                 md,
                 best_score=best_score,
                 best_it=best_it,
+                net_option=self.net_option,
+            )
+        elif self.state == self.STATE_LOBBY:
+            is_host = self.lan_host is not None
+            ip_txt = self.lan_host.local_ip if is_host else ""
+            if is_host:
+                conn_ids = self.lan_host.connected_ids
+                n_total = 1 + len(conn_ids)
+                st_txt = f"SALA ABIERTA — {n_total}/3 CONSOLAS CONECTADAS"
+            else:
+                conn_ids = [p.id for p in self.world.players if not p.is_bot] if (self.lan_client and self.lan_client.connected) else []
+                st_txt = self.lan_client.status_text if self.lan_client else "CONECTANDO..."
+            self.hud.draw_lobby(
+                self.screen,
+                self.elapsed,
+                is_host,
+                ip_txt,
+                st_txt,
+                conn_ids,
+                self.local_id,
+                self.world.map_def,
+                GAME_MODES[self.mode_idx],
             )
         else:
-            self.hud.draw_gameplay_hud(self.screen, self.world, self.camera, self.fps_display)
+            self.hud.draw_gameplay_hud(self.screen, self.world, self.camera, self.fps_display, local_id=self.local_id)
             if self.state == self.STATE_PAUSED:
                 self.hud.draw_pause(self.screen, self.sound.music_on, self.sound.sfx_on)
             elif self.state == self.STATE_GAMEOVER:
                 self.hud.draw_gameover(self.screen, self.world, self.elapsed, self.last_new_record)
 
-        # Volcar el lienzo 720x720 al display real (sin pygame.SCALED)
         dw, dh = self.display.get_size()
         if (dw, dh) == (SCREEN_W, SCREEN_H):
             self.display.blit(self.screen, (0, 0))
@@ -324,6 +517,7 @@ class GuerraAgua4DGame:
             running = self.handle_events()
             self.update(dt)
             self.render()
+        self._close_network()
         self.sound.stop_music()
         pygame.quit()
 

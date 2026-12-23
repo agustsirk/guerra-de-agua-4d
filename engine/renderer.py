@@ -56,11 +56,12 @@ class HybridRenderer:
         screen: pygame.Surface,
         world: World3D,
         camera: CameraController,
+        local_id: int = 0,
     ) -> None:
         is_pixel = camera.is_pixel
         surf = self.pixel_surf if is_pixel else screen
         vw, vh = surf.get_size()
-        basis = camera.build_basis(world)
+        basis = camera.build_basis(world, local_id=local_id)
 
         # 1. Cielo (o foto personalizada del mapa si existe)
         self._draw_sky(surf, vw, vh, basis, world, is_pixel)
@@ -113,7 +114,7 @@ class HybridRenderer:
 
         # Jugadores
         for p in world.players:
-            if (camera.is_fps and p.id == 0) or p.in_tank:
+            if (camera.is_fps and p.id == local_id) or p.in_tank:
                 continue
             self._queue_player(draw_queue, surf, vw, vh, basis, p, world.elapsed, is_pixel)
 
@@ -148,9 +149,10 @@ class HybridRenderer:
             surf.blit(sh, (int(sx - fg.get_width() // 2) + 1, int(sy) + 1))
             surf.blit(fg, (int(sx - fg.get_width() // 2), int(sy)))
 
-        # 6. Arma en mano y mira en FPS
+        # 6. Arma en mano y mira en FPS del jugador local
         if camera.is_fps:
-            self._draw_fps_viewmodel(surf, vw, vh, world.players[0], is_pixel)
+            me = world.players[max(0, min(len(world.players) - 1, local_id))]
+            self._draw_fps_viewmodel(surf, vw, vh, me, is_pixel)
 
         if is_pixel:
             pygame.transform.scale(self.pixel_surf, (SCREEN_W, SCREEN_H), screen)

@@ -71,31 +71,35 @@ class CameraController:
         self.banner_text = f"ESTILO {self.render_style} EN CÁMARA {num} ({tag})"
         self.banner_timer = 1.8
 
-    def update(self, dt: float, world: World3D, rts_pan: Tuple[float, float] = (0.0, 0.0)) -> None:
+    def update(
+        self,
+        dt: float,
+        world: World3D,
+        rts_pan: Tuple[float, float] = (0.0, 0.0),
+        local_id: int = 0,
+    ) -> None:
         if self.banner_timer > 0.0:
             self.banner_timer = max(0.0, self.banner_timer - dt)
 
-        p1 = world.players[0]
+        me = world.players[max(0, min(len(world.players) - 1, local_id))]
         k = min(1.0, dt * 7.5)
-        self.smooth_x += (p1.x - self.smooth_x) * k
-        self.smooth_y += (p1.y - self.smooth_y) * k
-        self.smooth_z += (p1.z - self.smooth_z) * k
+        self.smooth_x += (me.x - self.smooth_x) * k
+        self.smooth_y += (me.y - self.smooth_y) * k
+        self.smooth_z += (me.z - self.smooth_z) * k
 
-        # Interpolación angular más corta para el yaw en TPS
-        diff = math.atan2(math.sin(p1.yaw - self.smooth_yaw), math.cos(p1.yaw - self.smooth_yaw))
+        diff = math.atan2(math.sin(me.yaw - self.smooth_yaw), math.cos(me.yaw - self.smooth_yaw))
         self.smooth_yaw += diff * min(1.0, dt * 9.0)
 
         if self.mode == CAM_RTS:
             self.rts_pan_x = max(-10.0, min(10.0, self.rts_pan_x + rts_pan[0] * 14.0 * dt))
             self.rts_pan_z = max(-5.0, min(5.0, self.rts_pan_z + rts_pan[1] * 14.0 * dt))
 
-    def build_basis(self, world: World3D) -> CameraBasis:
-        """Devuelve el proyector 3D/Ortográfico correspondiente a la cámara activa."""
-        p1: Player3D = world.players[0]
-        it_p = next((p for p in world.players if p.is_it), p1)
+    def build_basis(self, world: World3D, local_id: int = 0) -> CameraBasis:
+        """Devuelve el proyector 3D/Ortográfico correspondiente a la cámara activa del jugador local."""
+        me: Player3D = world.players[max(0, min(len(world.players) - 1, local_id))]
+        it_p = next((p for p in world.players if p.is_it), me)
 
         if self.mode == CAM_2D_SIDE:
-            # Vista lateral ortográfica clásica (Metal Slug) con ligera inclinación para ver el patio
             cx = max(-9.5, min(9.5, self.smooth_x * 0.72 + it_p.x * 0.28))
             return CameraBasis(
                 pos=(cx, 6.2, 32.0),
@@ -105,7 +109,6 @@ class CameraController:
             )
 
         if self.mode == CAM_2D_TOP:
-            # Vista cenital oblicua ortográfica de todo el patio
             cx = max(-5.5, min(5.5, self.smooth_x * 0.35))
             return CameraBasis(
                 pos=(cx, 30.0, 9.0),
@@ -115,29 +118,26 @@ class CameraController:
             )
 
         if self.mode in (CAM_2D_FPS, CAM_3D_FPS):
-            # Primera persona desde los ojos de 1P (en tanque un poco más arriba)
-            eye_y = p1.y + (2.05 if p1.in_tank else 1.58)
-            ax, ay, az = p1.aim_vector()
-            eye = (p1.x + ax * 0.35, eye_y, p1.z + az * 0.35)
+            eye_y = me.y + (2.05 if me.in_tank else 1.58 * me.scale)
+            ax, ay, az = me.aim_vector()
+            eye = (me.x + ax * 0.35, eye_y, me.z + az * 0.35)
             tgt = (eye[0] + ax * 10.0, eye[1] + ay * 10.0, eye[2] + az * 10.0)
             return CameraBasis(pos=eye, target=tgt, ortho=False, fov_deg=72.0, near=0.35)
 
         if self.mode == CAM_3D_TPS:
-            # Tercera persona sobre el hombro detrás de 1P
             fx = math.cos(self.smooth_yaw)
             fz = math.sin(self.smooth_yaw)
             rx = -fz
             rz = fx
             cam_pos = (
-                p1.x - fx * 6.4 + rx * 0.9,
-                p1.y + 3.45,
-                p1.z - fz * 6.4 + rz * 0.9,
+                me.x - fx * 6.4 + rx * 0.9,
+                me.y + 3.45,
+                me.z - fz * 6.4 + rz * 0.9,
             )
-            tgt = (p1.x + fx * 6.5, p1.y + 1.45, p1.z + fz * 6.5)
+            tgt = (me.x + fx * 6.5, me.y + 1.45, me.z + fz * 6.5)
             return CameraBasis(pos=cam_pos, target=tgt, ortho=False, fov_deg=64.0, near=0.45)
 
         if self.mode == CAM_3D_HIGH:
-            # Vista aérea táctica 3D inclinada
             cx = max(-8.0, min(8.0, self.smooth_x * 0.65))
             cz = max(-3.0, min(3.0, self.smooth_z * 0.45))
             return CameraBasis(
@@ -149,7 +149,6 @@ class CameraController:
             )
 
         if self.mode == CAM_3D_SIDE:
-            # Lateral 2.5D con perspectiva 3D real y profundidad del patio
             cx = max(-9.0, min(9.0, self.smooth_x * 0.72 + it_p.x * 0.28))
             return CameraBasis(
                 pos=(cx, 4.9, 18.8),
@@ -159,7 +158,6 @@ class CameraController:
                 near=0.5,
             )
 
-        # CAM_RTS: Vista estratégica amplia de todo el patio
         return CameraBasis(
             pos=(self.rts_pan_x, 23.5, self.rts_pan_z + 19.5),
             target=(self.rts_pan_x, 0.0, self.rts_pan_z - 1.2),

@@ -801,7 +801,12 @@ class World3D:
                 self.mode_banner_t = 2.4
                 self.play_sfx("tag")
 
-    def update(self, dt: float, p1_cmd: PlayerCommand) -> None:
+    def set_human_ids(self, human_ids: List[int]) -> None:
+        hset = set(human_ids)
+        for p in self.players:
+            p.is_bot = p.id not in hset
+
+    def update(self, dt: float, p1_cmd: PlayerCommand, remote_cmds: Optional[dict] = None) -> None:
         self.elapsed += dt
         if self.mode_banner_t > 0.0:
             self.mode_banner_t = max(0.0, self.mode_banner_t - dt)
@@ -821,8 +826,16 @@ class World3D:
         # Reglas especiales de los 20 modos
         self._update_mode_rules(dt)
 
+        rcmds = remote_cmds or {}
         for p in self.players:
-            cmd = self.bots[p.id - 1].decide(dt, p, self) if p.is_bot else p1_cmd
+            if p.id == 0:
+                cmd = p1_cmd
+            elif (not p.is_bot) and (p.id in rcmds):
+                cmd = rcmds[p.id]
+            elif not p.is_bot:
+                cmd = PlayerCommand()
+            else:
+                cmd = self.bots[p.id - 1].decide(dt, p, self)
             self._update_player(p, dt, cmd)
 
         self._update_allies(dt)
