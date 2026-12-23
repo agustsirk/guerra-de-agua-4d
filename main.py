@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Las Traes: Guerra de Agua 4D — Versión Completa (Fases 1–4)
-===========================================================
-• Un solo mundo 3D unificado (X, Y, Z) 100% CPU en Pygame (sin GPU)
-• 8 cámaras en tiempo real + switch PIXEL <-> 3D sin reiniciar la partida
-• 20 modos de juego + 4 mapas JSON (y listo para las fotos de tu escuela)
-• Búnkeres 0/4, rescate POW, armas H/S, Globos, Tanque H2O-001 y Vista 8 RTS
-• Guardado persistente de récords en microSD (save_data.json) + música chiptune
-• Controles completos de teclado y R36 Ultra (D-Pad + 2 Sticks + L1/R1/L2/R2)
+Las Traes: Guerra de Agua 4D — Versión Completa (Fix Display KMSDRM R36 Ultra)
+==============================================================================
+• Renderizado a lienzo interno 720x720 sin pygame.SCALED (evita pantalla negra
+  en KMSDRM / ArkOS en R36 Ultra y RK3326).
+• Registro automático de diagnósticos y errores en log.txt.
 """
 
 import os
 import sys
+import traceback
 import pygame
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,11 +37,33 @@ class GuerraAgua4DGame:
     STATE_GAMEOVER = "GAMEOVER"
 
     def __init__(self, headless: bool = False) -> None:
+        pygame.mixer.pre_init(22050, -16, 1, 1024)
         pygame.init()
         pygame.display.set_caption("Las Traes: Guerra de Agua 4D")
-        flags = 0 if headless else pygame.SCALED
-        self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
+
+        # En consola portátil (ArkOS/KMSDRM sin DISPLAY X11): pantalla completa nativa SIN pygame.SCALED!
+        is_console = (not headless) and (not os.environ.get("DISPLAY")) and (not os.environ.get("WAYLAND_DISPLAY"))
+        if headless:
+            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        elif is_console:
+            pygame.mouse.set_visible(False)
+            try:
+                self.display = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            except Exception:
+                self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), pygame.FULLSCREEN)
+        else:
+            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+
+        # Lienzo interno exacto 720x720 (si la pantalla ya es 720x720, blit directo sin reescalado)
+        self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
         self.clock = pygame.time.Clock()
+
+        if not headless:
+            print(
+                f"[GuerraAgua4D] driver={pygame.display.get_driver()} "
+                f"display={self.display.get_size()} console={is_console}",
+                flush=True,
+            )
 
         self.saves = SaveManager(os.path.join(BASE_DIR, "save_data.json"))
         self.sound = RetroSound(music_on=self.saves.music_on, sfx_on=self.saves.sfx_on)
@@ -61,6 +81,9 @@ class GuerraAgua4DGame:
         self.renderer = HybridRenderer(self.sprites, self.map_registry)
         self.hud = ArcadeHUD(self.sprites)
         self.inputs = InputManager()
+
+        if not headless:
+            print(f"[GuerraAgua4D] joysticks={len(self.inputs.joysticks)} maps={len(self.map_registry.maps)}", flush=True)
 
         self.state = self.STATE_TITLE
         self.elapsed = 0.0
@@ -89,6 +112,12 @@ class GuerraAgua4DGame:
         self.sound.play("tag")
         self.sound.start_music()
 
+    def _map_mouse_to_canvas(self, pos):
+        dw, dh = self.display.get_size()
+        if dw <= 0 or dh <= 0:
+            return pos
+        return (int(pos[0] * SCREEN_W / dw), int(pos[1] * SCREEN_H / dh))
+
     def handle_events(self) -> bool:
         if self.inputs.is_exit_combo_held():
             return False
@@ -101,7 +130,8 @@ class GuerraAgua4DGame:
                 self.inputs.refresh_joysticks()
 
             if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.state == self.STATE_PLAYING:
-                if self.hud.handle_click(ev.pos, self.camera, self.world):
+                cpos = self._map_mouse_to_canvas(ev.pos)
+                if self.hud.handle_click(cpos, self.camera, self.world):
                     self.sound.play("camera")
 
             if ev.type == pygame.KEYDOWN:
@@ -273,6 +303,17 @@ class GuerraAgua4DGame:
             elif self.state == self.STATE_GAMEOVER:
                 self.hud.draw_gameover(self.screen, self.world, self.elapsed, self.last_new_record)
 
+        # Volcar el lienzo 720x720 al display real (sin pygame.SCALED)
+        dw, dh = self.display.get_size()
+        if (dw, dh) == (SCREEN_W, SCREEN_H):
+            self.display.blit(self.screen, (0, 0))
+        else:
+            side = min(dw, dh)
+            ox = (dw - side) // 2
+            oy = (dh - side) // 2
+            self.display.fill((0, 0, 0))
+            self.display.blit(pygame.transform.scale(self.screen, (side, side)), (ox, oy))
+
         pygame.display.flip()
 
     def run(self) -> None:
@@ -288,8 +329,14 @@ class GuerraAgua4DGame:
 
 
 def main() -> None:
-    game = GuerraAgua4DGame(headless=False)
-    game.run()
+    try:
+        game = GuerraAgua4DGame(headless=False)
+        game.run()
+    except Exception:
+        log_path = os.path.join(BASE_DIR, "log.txt")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            traceback.print_exc(file=fh)
+        traceback.print_exc()
 
 
 if __name__ == "__main__":

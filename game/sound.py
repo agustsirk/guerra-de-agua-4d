@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Sintetizador retro procedural + música arcade chiptune en bucle — Fase 4.
-Sin archivos externos y con fallback silencioso en entornos sin audio.
+Sintetizador retro procedural + música arcade chiptune en bucle — Fix ArkOS/R36 Ultra.
+Adapta automáticamente los buffers PCM a la frecuencia y canales reales del mixer
+(evita sonido acelerado/distorsionado cuando pygame.init() abre 44100 Hz estéreo).
 """
 
 from array import array
@@ -16,19 +17,34 @@ class RetroSound:
         self.enabled = False
         self.music_on = music_on
         self.sfx_on = sfx_on
+        self.sample_rate = 22050
+        self.channels = 1
         self.sounds: Dict[str, pygame.mixer.Sound] = {}
         self.bgm_sound: Optional[pygame.mixer.Sound] = None
         self.bgm_channel: Optional[pygame.mixer.Channel] = None
         try:
-            if not pygame.mixer.get_init():
-                pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=512)
+            # Reiniciar mixer a 22050 Hz mono (ligero para R36 Ultra y exacto para los synths)
+            if pygame.mixer.get_init():
+                pygame.mixer.quit()
+            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=1024)
+            init_info = pygame.mixer.get_init()
+            if init_info:
+                self.sample_rate = int(init_info[0])
+                self.channels = int(init_info[2])
             self.enabled = True
             self._build()
         except Exception:
             self.enabled = False
 
+    def _append_sample(self, buf: array, sample_int: int) -> None:
+        if self.channels == 2:
+            buf.append(sample_int)
+            buf.append(sample_int)
+        else:
+            buf.append(sample_int)
+
     def _wave(self, dur: float, f0: float, f1: float, vol: float, kind: str) -> pygame.mixer.Sound:
-        sr = 22050
+        sr = self.sample_rate
         n = max(1, int(sr * dur))
         buf = array("h")
         phase = 0.0
@@ -43,13 +59,14 @@ class RetroSound:
                 v = random.uniform(-1.0, 1.0)
             else:
                 v = math.sin(phase)
-            buf.append(int(max(-1.0, min(1.0, v * vol * env)) * 32767))
+            s_val = int(max(-1.0, min(1.0, v * vol * env)) * 32767)
+            self._append_sample(buf, s_val)
         return pygame.mixer.Sound(buffer=buf.tobytes())
 
     def _build_bgm_loop(self) -> pygame.mixer.Sound:
-        """Genera un bucle chiptune veraniego arcade de 6.4 segundos (150 BPM)."""
-        sr = 22050
-        step_dur = 0.20  # Corchea a 150 BPM
+        """Genera un bucle chiptune veraniego arcade de 6.4 segundos adaptado a sample_rate/channels."""
+        sr = self.sample_rate
+        step_dur = 0.20
         melody = [
             523.25, 659.25, 783.99, 659.25, 880.00, 783.99, 659.25, 587.33,
             523.25, 659.25, 783.99, 1046.50, 880.00, 783.99, 659.25, 0.0,
@@ -73,10 +90,11 @@ class RetroSound:
                 val = 0.0
                 if f_mel > 0.0:
                     p_mel += math.tau * f_mel / sr
-                    val += (0.065 if math.sin(p_mel) >= 0 else -0.065) * env
+                    val += (0.055 if math.sin(p_mel) >= 0 else -0.055) * env
                 p_bas += math.tau * f_bas / sr
-                val += math.sin(p_bas) * 0.085 * env
-                buf.append(int(max(-1.0, min(1.0, val)) * 32767))
+                val += math.sin(p_bas) * 0.075 * env
+                s_val = int(max(-1.0, min(1.0, val)) * 32767)
+                self._append_sample(buf, s_val)
         return pygame.mixer.Sound(buffer=buf.tobytes())
 
     def _build(self) -> None:
