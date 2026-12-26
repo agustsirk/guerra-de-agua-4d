@@ -82,20 +82,36 @@ class GuerraAgua4DGame:
 
         if use_gl_standalone and not force_cpu:
             self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
-            try:
-                from engine.gl_renderer import ModernGLRenderer
-                self.gl_renderer = ModernGLRenderer(
-                    self.gfx_settings,
-                    SCREEN_W,
-                    SCREEN_H,
-                    standalone=True,
-                    prefer_gles=prefer_gles,
-                    force_gles_shaders=force_gles_shaders,
-                    log_fn=self._gl_log,
-                )
-            except Exception:
-                self._gl_log("[GL] ERROR ModernGL standalone:\n" + traceback.format_exc())
-                self.gl_renderer = None
+            if force_gles_shaders:
+                try:
+                    from engine.gles_ctypes import CtypesGLESRenderer
+                    self.gl_renderer = CtypesGLESRenderer(
+                        self.gfx_settings,
+                        SCREEN_W,
+                        SCREEN_H,
+                        standalone=True,
+                        prefer_gles=True,
+                        force_gles_shaders=True,
+                        log_fn=self._gl_log,
+                    )
+                except Exception:
+                    self._gl_log("[GL] ERROR CtypesGLES standalone:\n" + traceback.format_exc())
+                    self.gl_renderer = None
+            if self.gl_renderer is None:
+                try:
+                    from engine.gl_renderer import ModernGLRenderer
+                    self.gl_renderer = ModernGLRenderer(
+                        self.gfx_settings,
+                        SCREEN_W,
+                        SCREEN_H,
+                        standalone=True,
+                        prefer_gles=prefer_gles,
+                        force_gles_shaders=force_gles_shaders,
+                        log_fn=self._gl_log,
+                    )
+                except Exception:
+                    self._gl_log("[GL] ERROR ModernGL standalone:\n" + traceback.format_exc())
+                    self.gl_renderer = None
         elif (not headless) and (not force_cpu):
             self.gl_renderer = self._init_opengl_window(is_console=is_console, prefer_gles=prefer_gles, force_gles_shaders=force_gles_shaders)
 
@@ -118,7 +134,11 @@ class GuerraAgua4DGame:
 
         self.clock = pygame.time.Clock()
 
-        backend = f"ModernGL({self.gl_renderer.shader_profile})" if self.gl_renderer is not None else "CPU"
+        if self.gl_renderer is not None:
+            rname = type(self.gl_renderer).__name__
+            backend = f"{rname}({self.gl_renderer.shader_profile})"
+        else:
+            backend = "CPU"
         self._gl_log(
             f"[GuerraAgua4D] driver={pygame.display.get_driver()} backend={backend} "
             f"profile={self.gfx_settings.profile} display={self.display.get_size()} console={is_console}"
@@ -174,16 +194,41 @@ class GuerraAgua4DGame:
 
     def _init_opengl_window(self, is_console: bool, prefer_gles: bool, force_gles_shaders: bool):
         """
-        Intenta crear ventana Pygame con OpenGL ES 3.0 / 3.2 (EGL para Mali-G31 en ArkOS)
-        o OpenGL 3.3 Core (PC), registrando el traceback completo en consola y debug_gl.log.
+        Crea ventana Pygame con OpenGL ES 3.0 / 3.2 (EGL para Mali-G31 en ArkOS)
+        o OpenGL 3.3 Core (PC). Usa `CtypesGLESRenderer` (nativo directo a libGLESv2,
+        SIN requerir moderngl) como prioridad en R36 Ultra y `ModernGLRenderer` en PC,
+        registrando el traceback completo en consola y debug_gl.log.
         """
+        has_numpy = False
+        has_moderngl = False
+        CtypesGLESRenderer = None
+        ModernGLRenderer = None
+
         try:
             import numpy as _np
-            import moderngl as _mgl
-            from engine.gl_renderer import ModernGLRenderer
-            self._gl_log(f"[GL] Dependencias OK: moderngl={getattr(_mgl, '__version__', '?')} numpy={getattr(_np, '__version__', '?')}")
+            has_numpy = True
+            self._gl_log(f"[GL] numpy OK: {getattr(_np, '__version__', '?')}")
         except Exception:
-            self._gl_log("[GL] ERROR importando moderngl/numpy/ModernGLRenderer:\n" + traceback.format_exc())
+            self._gl_log("[GL] ERROR importando numpy:\n" + traceback.format_exc())
+            return None
+
+        try:
+            from engine.gles_ctypes import CtypesGLESRenderer as _CGR
+            CtypesGLESRenderer = _CGR
+            self._gl_log("[GL] Backend nativo CtypesGLESRenderer listo (sin moderngl).")
+        except Exception:
+            self._gl_log("[GL] ERROR importando CtypesGLESRenderer:\n" + traceback.format_exc())
+
+        try:
+            import moderngl as _mgl
+            from engine.gl_renderer import ModernGLRenderer as _MGR
+            ModernGLRenderer = _MGR
+            has_moderngl = True
+            self._gl_log(f"[GL] Backend ModernGL disponible: {getattr(_mgl, '__version__', '?')}")
+        except Exception as exc:
+            self._gl_log(f"[GL] ModernGL no instalado ({type(exc).__name__}: {exc}) — se usará CtypesGLESRenderer nativo.")
+
+        if CtypesGLESRenderer is None and not has_moderngl:
             return None
 
         es_mask = getattr(pygame, "GL_CONTEXT_PROFILE_ES", 4)
@@ -225,23 +270,43 @@ class GuerraAgua4DGame:
                     self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
 
                 self._gl_log(f"[GL] Ventana SDL2 creada OK ({label}): driver={pygame.display.get_driver()} size={self.display.get_size()}")
-                renderer = ModernGLRenderer(
-                    self.gfx_settings,
-                    SCREEN_W,
-                    SCREEN_H,
-                    standalone=False,
-                    prefer_gles=use_es,
-                    force_gles_shaders=force_gles_shaders or use_es,
-                    log_fn=self._gl_log,
-                )
-                return renderer
+
+                # Orden de backends: en R36 Ultra (prefer_gles) usar CtypesGLESRenderer primero;
+                # en PC usar ModernGL si está instalado y si falla caer a CtypesGLESRenderer.
+                backends = []
+                if prefer_gles or not has_moderngl:
+                    if CtypesGLESRenderer is not None:
+                        backends.append(("CtypesGLESRenderer", CtypesGLESRenderer))
+                    if has_moderngl and ModernGLRenderer is not None:
+                        backends.append(("ModernGLRenderer", ModernGLRenderer))
+                else:
+                    if has_moderngl and ModernGLRenderer is not None:
+                        backends.append(("ModernGLRenderer", ModernGLRenderer))
+                    if CtypesGLESRenderer is not None:
+                        backends.append(("CtypesGLESRenderer", CtypesGLESRenderer))
+
+                for bname, bcls in backends:
+                    try:
+                        self._gl_log(f"[GL] Inicializando {bname} sobre '{label}'...")
+                        return bcls(
+                            self.gfx_settings,
+                            SCREEN_W,
+                            SCREEN_H,
+                            standalone=False,
+                            prefer_gles=use_es,
+                            force_gles_shaders=force_gles_shaders or use_es,
+                            log_fn=self._gl_log,
+                        )
+                    except Exception:
+                        self._gl_log(f"[GL] FALLÓ {bname} sobre '{label}':\n" + traceback.format_exc())
             except Exception:
-                self._gl_log(f"[GL] FALLÓ perfil '{label}':\n" + traceback.format_exc())
-                try:
-                    pygame.display.quit()
-                    pygame.display.init()
-                except Exception:
-                    pass
+                self._gl_log(f"[GL] FALLÓ ventana SDL2 '{label}':\n" + traceback.format_exc())
+
+            try:
+                pygame.display.quit()
+                pygame.display.init()
+            except Exception:
+                pass
 
         self._gl_log("[GL] Todos los perfiles OpenGL/GLES fallaron; activando respaldo CPU texturizado.")
         return None

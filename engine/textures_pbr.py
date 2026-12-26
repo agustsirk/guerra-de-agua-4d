@@ -32,8 +32,8 @@ def _height_to_normal(height: np.ndarray, strength: float = 2.4) -> np.ndarray:
 
 
 def _value_noise(size: int, seed: int, freq: int) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    grid = rng.random((freq, freq), dtype=np.float32)
+    rng = np.random.RandomState(seed)
+    grid = rng.rand(freq, freq).astype(np.float32)
     y = np.linspace(0, freq, size, endpoint=False, dtype=np.float32)
     x = np.linspace(0, freq, size, endpoint=False, dtype=np.float32)
     yi = np.floor(y).astype(np.int32)
