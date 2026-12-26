@@ -13,8 +13,11 @@ todas las 8 cámaras (tanto 3D como 2D/isométricas y modo PIXEL):
   Pase 6: Composición nítida del HUD 2D de Pygame + Viewmodel FPS + textos flotantes 3D
 """
 
+from ctypes.util import find_library
 import math
-from typing import List, Optional, Tuple
+import os
+import traceback
+from typing import Callable, List, Optional, Tuple
 import numpy as np
 import pygame
 import moderngl
@@ -31,19 +34,7 @@ from config import (
 from engine.camera import CameraController
 from engine.graphics_settings import GraphicsSettings
 from engine.math3d import CameraBasis, SUN_DIR
-from engine.shaders_gl import (
-    BLUR_FRAG,
-    BRIGHT_FRAG,
-    COMPOSITE_FRAG,
-    HUD_FRAG,
-    PBR_FRAG,
-    PBR_VERT,
-    QUAD_VERT,
-    SHADOW_FRAG,
-    SHADOW_VERT,
-    SKY_FRAG,
-    SKY_VERT,
-)
+from engine.shaders_gl import get_shader_sources
 from engine.textures_pbr import generate_pbr_arrays
 from engine.world3d import Box3D, World3D
 
@@ -357,10 +348,94 @@ def _kind_to_material(kind: str) -> Tuple[float, float, float]:
     return (0.0, 0.0, 0.10)
 
 
+def _find_gles_egl_libs() -> Tuple[List[str], List[str]]:
+    """Descubre librerías OpenGL ES y EGL disponibles en Linux ARM64 (ArkOS/Mali-G31) o x86."""
+    gles_candidates = [
+        find_library("GLESv2"),
+        "/usr/lib/aarch64-linux-gnu/libGLESv2.so.2",
+        "/usr/lib/aarch64-linux-gnu/libmali.so",
+        "/usr/lib/libmali.so",
+        "libGLESv2.so.2",
+        "libGLESv2.so",
+    ]
+    egl_candidates = [
+        find_library("EGL"),
+        "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
+        "/usr/lib/aarch64-linux-gnu/libmali.so",
+        "/usr/lib/libmali.so",
+        "libEGL.so.1",
+        "libEGL.so",
+    ]
+    gles_ok = []
+    for c in gles_candidates:
+        if c and c not in gles_ok and (not c.startswith("/") or os.path.exists(c)):
+            gles_ok.append(c)
+    egl_ok = []
+    for c in egl_candidates:
+        if c and c not in egl_ok and (not c.startswith("/") or os.path.exists(c)):
+            egl_ok.append(c)
+    return gles_ok, egl_ok
+
+
+def _create_moderngl_context(
+    standalone: bool,
+    prefer_gles: bool,
+    log_fn: Callable[[str], None],
+) -> moderngl.Context:
+    """
+    Crea/adjunta el contexto ModernGL priorizando EGL + OpenGL ES 3.0/3.2 (require=300)
+    en R36 Ultra / Mali-G31 y OpenGL 3.3 Core en PC, registrando cada intento.
+    """
+    gles_libs, egl_libs = _find_gles_egl_libs()
+    log_fn(f"[GL] Librerías detectadas: GLES={gles_libs[:3]} EGL={egl_libs[:3]} prefer_gles={prefer_gles} standalone={standalone}")
+
+    attempts = []
+    if standalone:
+        if prefer_gles and gles_libs and egl_libs:
+            attempts.append(("standalone EGL+GLESv2 (require=300)", lambda: moderngl.create_standalone_context(require=300, backend="egl", libgl=gles_libs[0], libegl=egl_libs[0])))
+        attempts.append(("standalone EGL default (require=300)", lambda: moderngl.create_standalone_context(require=300, backend="egl")))
+        attempts.append(("standalone default (require=300)", lambda: moderngl.create_standalone_context(require=300)))
+    elif prefer_gles:
+        for gl_lib in gles_libs[:2]:
+            for egl_lib in egl_libs[:2]:
+                attempts.append((
+                    f"detect EGL ({gl_lib} + {egl_lib}, require=300)",
+                    lambda g=gl_lib, e=egl_lib: moderngl.create_context(require=300, backend="egl", libgl=g, libegl=e),
+                ))
+        attempts.append(("detect EGL default (require=300)", lambda: moderngl.create_context(require=300, backend="egl")))
+        attempts.append(("detect default (require=300)", lambda: moderngl.create_context(require=300)))
+    else:
+        attempts.append(("detect default (require=330)", lambda: moderngl.create_context(require=330)))
+        attempts.append(("detect default (require=300)", lambda: moderngl.create_context(require=300)))
+        if gles_libs and egl_libs:
+            attempts.append(("detect EGL+GLESv2 (require=300)", lambda: moderngl.create_context(require=300, backend="egl", libgl=gles_libs[0], libegl=egl_libs[0])))
+        attempts.append(("detect EGL default (require=300)", lambda: moderngl.create_context(require=300, backend="egl")))
+
+    last_exc: Optional[Exception] = None
+    for label, fn in attempts:
+        try:
+            log_fn(f"[GL] Intentando ModernGL: {label}")
+            ctx = fn()
+            log_fn(
+                f"[GL] Contexto OK ({label}) -> version_code={ctx.version_code} "
+                f"GL_VERSION='{ctx.info.get('GL_VERSION', '')}' "
+                f"GL_RENDERER='{ctx.info.get('GL_RENDERER', '')}' "
+                f"GL_VENDOR='{ctx.info.get('GL_VENDOR', '')}'"
+            )
+            return ctx
+        except Exception as exc:
+            last_exc = exc
+            log_fn(f"[GL] Falló intento '{label}': {type(exc).__name__}: {exc}")
+            log_fn(traceback.format_exc())
+
+    assert last_exc is not None
+    raise last_exc
+
+
 class ModernGLRenderer:
     """
-    Pipeline OpenGL/ModernGL completo para 'Las Traes: Guerra de Agua 4D'.
-    Soporta ventana Pygame OpenGL en vivo y modo headless EGL para tests/capturas.
+    Pipeline OpenGL / OpenGL ES 3.0+ (ModernGL) completo para 'Las Traes: Guerra de Agua 4D'.
+    Compatible con Mali-G31 (ArkOS KMSDRM + EGL + GLSL 300 es) y PC (OpenGL 3.3+ Core).
     """
 
     def __init__(
@@ -369,28 +444,32 @@ class ModernGLRenderer:
         width: int = SCREEN_W,
         height: int = SCREEN_H,
         standalone: bool = False,
+        prefer_gles: bool = False,
+        force_gles_shaders: bool = False,
+        log_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.settings = settings
         self.width = width
         self.height = height
         self.standalone = standalone
+        self._log = log_fn or (lambda msg: None)
 
-        if standalone:
-            self.ctx = moderngl.create_standalone_context(backend="egl")
-        else:
-            self.ctx = moderngl.create_context()
+        self.ctx = _create_moderngl_context(standalone=standalone, prefer_gles=prefer_gles, log_fn=self._log)
+        self.gl_version = str(self.ctx.info.get("GL_VERSION", ""))
+        self.gl_renderer_name = str(self.ctx.info.get("GL_RENDERER", ""))
+        self.is_gles = (
+            force_gles_shaders
+            or prefer_gles
+            or ("ES" in self.gl_version.upper())
+            or (self.ctx.version_code < 330)
+        )
 
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.ctx.front_face = "ccw"
 
-        # 1. Compilar shaders GLSL
-        self.prog_shadow = self.ctx.program(vertex_shader=SHADOW_VERT, fragment_shader=SHADOW_FRAG)
-        self.prog_sky = self.ctx.program(vertex_shader=SKY_VERT, fragment_shader=SKY_FRAG)
-        self.prog_pbr = self.ctx.program(vertex_shader=PBR_VERT, fragment_shader=PBR_FRAG)
-        self.prog_bright = self.ctx.program(vertex_shader=QUAD_VERT, fragment_shader=BRIGHT_FRAG)
-        self.prog_blur = self.ctx.program(vertex_shader=QUAD_VERT, fragment_shader=BLUR_FRAG)
-        self.prog_comp = self.ctx.program(vertex_shader=QUAD_VERT, fragment_shader=COMPOSITE_FRAG)
-        self.prog_hud = self.ctx.program(vertex_shader=QUAD_VERT, fragment_shader=HUD_FRAG)
+        # 1. Compilar shaders con auto-selección (#version 300 es <-> #version 330 core)
+        self.shader_profile = "GLSL 300 es" if self.is_gles else "GLSL 330 core"
+        self._compile_all_programs(use_gles=self.is_gles)
 
         # 2. Quad pantalla completa para Cielo, Bloom, ACES y HUD
         quad_data = np.array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1], dtype=np.float32)
@@ -402,20 +481,24 @@ class ModernGLRenderer:
         self.vao_hud = self.ctx.simple_vertex_array(self.prog_hud, self.quad_vbo, "in_pos")
 
         # 3. Generar y subir mapas PBR procedurales (6 materiales x 128x128)
+        # Normal map subido en RGBA8 (4 canales) para máxima compatibilidad hardware en Mali-G31 GLES 3.0
         n_arr, r_arr, d_arr = generate_pbr_arrays(128)
-        self.tex_normal = self.ctx.texture_array((128, 128, 6), 3, n_arr.tobytes())
+        alpha_pad = np.full((n_arr.shape[0], n_arr.shape[1], n_arr.shape[2], 1), 255, dtype=np.uint8)
+        n_rgba = np.ascontiguousarray(np.concatenate([n_arr, alpha_pad], axis=-1))
+
+        self.tex_normal = self.ctx.texture_array((128, 128, 6), 4, n_rgba.tobytes())
         self.tex_normal.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self.tex_normal.build_mipmaps()
         self.tex_normal.repeat_x = True
         self.tex_normal.repeat_y = True
 
-        self.tex_rough = self.ctx.texture_array((128, 128, 6), 1, r_arr.tobytes())
+        self.tex_rough = self.ctx.texture_array((128, 128, 6), 1, np.ascontiguousarray(r_arr).tobytes())
         self.tex_rough.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self.tex_rough.build_mipmaps()
         self.tex_rough.repeat_x = True
         self.tex_rough.repeat_y = True
 
-        self.tex_detail = self.ctx.texture_array((128, 128, 6), 1, d_arr.tobytes())
+        self.tex_detail = self.ctx.texture_array((128, 128, 6), 1, np.ascontiguousarray(d_arr).tobytes())
         self.tex_detail.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
         self.tex_detail.build_mipmaps()
         self.tex_detail.repeat_x = True
@@ -425,7 +508,9 @@ class ModernGLRenderer:
         self.tex_hud = self.ctx.texture((SCREEN_W, SCREEN_H), 4)
         self.tex_hud.filter = (moderngl.NEAREST, moderngl.NEAREST)
 
-        # 5. Framebuffers dinámicos (HDR, Shadow, Reflection, Bloom, Offscreen)
+        # 5. Framebuffers dinámicos (negocia RGBA16F 'f2' con respaldo seguro a RGBA8 'f1' para GLES 3.0)
+        self.hdr_dtype = "f2"
+        self.shadows_supported = True
         self.shadow_tex = None
         self.shadow_fbo = None
         self.refl_tex = None
@@ -452,7 +537,7 @@ class ModernGLRenderer:
         self._static_water_vbo: Optional[moderngl.Buffer] = None
         self._static_water_vao: Optional[moderngl.VertexArray] = None
 
-        self._dyn_cap = 262144 * 4  # 1 MB pre-asignado (evita re-alocaciones por frame)
+        self._dyn_cap = 262144 * 4
         self._dyn_vbo = self.ctx.buffer(reserve=self._dyn_cap, dynamic=True)
         self._dyn_vao_pbr = self.ctx.vertex_array(self.prog_pbr, [(self._dyn_vbo, VERTEX_FMT, *VERTEX_ATTRS)])
         self._dyn_vao_sh = self.ctx.vertex_array(
@@ -490,6 +575,38 @@ class ModernGLRenderer:
         self.prog_comp["u_bloom_tex"].value = 6
         self.prog_hud["u_hud_tex"].value = 7
 
+        self._log(
+            f"[GL] Pipeline listo: shaders={self.shader_profile} hdr_dtype={self.hdr_dtype} "
+            f"shadows={self.shadows_supported} profile={self.settings.profile}"
+        )
+
+    def _compile_all_programs(self, use_gles: bool) -> None:
+        """Compila los 7 shaders; si falla un perfil (330 core / 300 es), reintenta con el alterno."""
+        order = [use_gles, not use_gles]
+        last_exc: Optional[Exception] = None
+        for gles_flag in order:
+            tag = "GLSL 300 es" if gles_flag else "GLSL 330 core"
+            srcs = get_shader_sources(use_gles=gles_flag)
+            try:
+                self._log(f"[GL] Compilando shaders en perfil {tag}...")
+                self.prog_shadow = self.ctx.program(vertex_shader=srcs["shadow"][0], fragment_shader=srcs["shadow"][1])
+                self.prog_sky = self.ctx.program(vertex_shader=srcs["sky"][0], fragment_shader=srcs["sky"][1])
+                self.prog_pbr = self.ctx.program(vertex_shader=srcs["pbr"][0], fragment_shader=srcs["pbr"][1])
+                self.prog_bright = self.ctx.program(vertex_shader=srcs["bright"][0], fragment_shader=srcs["bright"][1])
+                self.prog_blur = self.ctx.program(vertex_shader=srcs["blur"][0], fragment_shader=srcs["blur"][1])
+                self.prog_comp = self.ctx.program(vertex_shader=srcs["comp"][0], fragment_shader=srcs["comp"][1])
+                self.prog_hud = self.ctx.program(vertex_shader=srcs["hud"][0], fragment_shader=srcs["hud"][1])
+                self.shader_profile = tag
+                self.is_gles = gles_flag
+                self._log(f"[GL] Shaders compilados OK ({tag}).")
+                return
+            except Exception as exc:
+                last_exc = exc
+                self._log(f"[GL] Error compilando shaders ({tag}): {exc}")
+                self._log(traceback.format_exc())
+        assert last_exc is not None
+        raise last_exc
+
     def _release_opt(self, obj) -> None:
         if obj is not None:
             try:
@@ -497,30 +614,44 @@ class ModernGLRenderer:
             except Exception:
                 pass
 
+    def _create_color_fbo(self, w: int, h: int, with_depth: bool, preferred_dtype: str):
+        """Crea un FBO de color probando preferred_dtype ('f2') y cayendo a 'f1' (RGBA8) en GLES 3.0."""
+        dtypes = [preferred_dtype] if preferred_dtype == "f1" else [preferred_dtype, "f1"]
+        last_exc: Optional[Exception] = None
+        for dt in dtypes:
+            tex = None
+            depth = None
+            try:
+                tex = self.ctx.texture((w, h), 4, dtype=dt)
+                tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                tex.repeat_x = False
+                tex.repeat_y = False
+                if with_depth:
+                    depth = self.ctx.depth_renderbuffer((w, h))
+                    fbo = self.ctx.framebuffer([tex], depth)
+                else:
+                    fbo = self.ctx.framebuffer([tex])
+                return tex, depth, fbo, dt
+            except Exception as exc:
+                last_exc = exc
+                self._release_opt(tex)
+                self._release_opt(depth)
+                self._log(f"[GL] FBO ({w}x{h} dtype={dt}) no soportado ({exc}), intentando fallback...")
+        assert last_exc is not None
+        raise last_exc
+
     def _build_fbos(self) -> None:
         s_sz = self.settings.shadow_map_size
         r_sz = self.settings.reflection_size
 
         if self.hdr_fbo is None:
-            self.hdr_tex = self.ctx.texture((self.width, self.height), 4, dtype="f2")
-            self.hdr_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            self.hdr_tex.repeat_x = False
-            self.hdr_tex.repeat_y = False
-            self.hdr_depth = self.ctx.depth_renderbuffer((self.width, self.height))
-            self.hdr_fbo = self.ctx.framebuffer([self.hdr_tex], self.hdr_depth)
-
+            pref_dt = "f2"
+            self.hdr_tex, self.hdr_depth, self.hdr_fbo, self.hdr_dtype = self._create_color_fbo(
+                self.width, self.height, with_depth=True, preferred_dtype=pref_dt
+            )
             bw, bh = max(90, self.width // 4), max(90, self.height // 4)
-            self.bloom_tex_a = self.ctx.texture((bw, bh), 4, dtype="f2")
-            self.bloom_tex_a.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            self.bloom_tex_a.repeat_x = False
-            self.bloom_tex_a.repeat_y = False
-            self.bloom_fbo_a = self.ctx.framebuffer([self.bloom_tex_a])
-
-            self.bloom_tex_b = self.ctx.texture((bw, bh), 4, dtype="f2")
-            self.bloom_tex_b.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            self.bloom_tex_b.repeat_x = False
-            self.bloom_tex_b.repeat_y = False
-            self.bloom_fbo_b = self.ctx.framebuffer([self.bloom_tex_b])
+            self.bloom_tex_a, _, self.bloom_fbo_a, _ = self._create_color_fbo(bw, bh, with_depth=False, preferred_dtype=self.hdr_dtype)
+            self.bloom_tex_b, _, self.bloom_fbo_b, _ = self._create_color_fbo(bw, bh, with_depth=False, preferred_dtype=self.hdr_dtype)
 
             if self.standalone:
                 self.out_tex = self.ctx.texture((self.width, self.height), 4, dtype="f1")
@@ -529,24 +660,28 @@ class ModernGLRenderer:
         if self._cur_shadow_size != s_sz:
             self._release_opt(self.shadow_fbo)
             self._release_opt(self.shadow_tex)
-            self.shadow_tex = self.ctx.depth_texture((s_sz, s_sz))
-            self.shadow_tex.compare_func = ""
-            self.shadow_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-            self.shadow_tex.repeat_x = False
-            self.shadow_tex.repeat_y = False
-            self.shadow_fbo = self.ctx.framebuffer(depth_attachment=self.shadow_tex)
+            try:
+                self.shadow_tex = self.ctx.depth_texture((s_sz, s_sz))
+                self.shadow_tex.compare_func = ""
+                self.shadow_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+                self.shadow_tex.repeat_x = False
+                self.shadow_tex.repeat_y = False
+                self.shadow_fbo = self.ctx.framebuffer(depth_attachment=self.shadow_tex)
+                self.shadows_supported = True
+            except Exception as exc:
+                self._log(f"[GL] Shadow depth_texture falló ({exc}); desactivando sombras PCF sin abortar GL.")
+                self.shadows_supported = False
+                self.shadow_fbo = None
+                self.shadow_tex = self.ctx.texture((4, 4), 1, bytes([255] * 16))
             self._cur_shadow_size = s_sz
 
         if self._cur_refl_size != r_sz:
             self._release_opt(self.refl_fbo)
             self._release_opt(self.refl_tex)
             self._release_opt(self.refl_depth)
-            self.refl_tex = self.ctx.texture((r_sz, r_sz), 4, dtype="f2")
-            self.refl_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            self.refl_tex.repeat_x = False
-            self.refl_tex.repeat_y = False
-            self.refl_depth = self.ctx.depth_renderbuffer((r_sz, r_sz))
-            self.refl_fbo = self.ctx.framebuffer([self.refl_tex], self.refl_depth)
+            self.refl_tex, self.refl_depth, self.refl_fbo, _ = self._create_color_fbo(
+                r_sz, r_sz, with_depth=True, preferred_dtype=self.hdr_dtype
+            )
             self._cur_refl_size = r_sz
 
     def rebuild_for_settings(self) -> None:
@@ -893,6 +1028,8 @@ class ModernGLRenderer:
         p["u_is_refl_pass"].value = 1.0 if is_refl_pass else 0.0
 
         flags = self.settings.to_shader_flags()
+        if not self.shadows_supported:
+            flags["u_use_shadows"] = 0.0
         for name in (
             "u_use_normal",
             "u_use_roughness",
@@ -1039,7 +1176,7 @@ class ModernGLRenderer:
         # -----------------------------------------------------------------
         # PASE 1: Shadow Depth Map Direccional (05)
         # -----------------------------------------------------------------
-        if self.settings.soft_shadows:
+        if self.settings.soft_shadows and self.shadows_supported and self.shadow_fbo is not None:
             self.shadow_fbo.use()
             self.ctx.viewport = (0, 0, self._cur_shadow_size, self._cur_shadow_size)
             self.ctx.clear(depth=1.0)
@@ -1104,7 +1241,7 @@ class ModernGLRenderer:
             self.ctx.disable(moderngl.DEPTH_TEST)
             self.bloom_fbo_a.use()
             self.ctx.viewport = (0, 0, bw, bh)
-            self.prog_bright["u_threshold"].value = 0.92
+            self.prog_bright["u_threshold"].value = 0.78 if self.hdr_dtype == "f1" else 0.92
             self.vao_bright.render(moderngl.TRIANGLES)
 
             for _ in range(max(1, self.settings.bloom_passes)):

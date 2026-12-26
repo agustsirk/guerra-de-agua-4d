@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 save_data.json
 .DS_Store
+debug_gl.log
+log.txt
+__pycache__/
+*.pyc

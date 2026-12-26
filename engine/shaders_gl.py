@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Shaders GLSL 330 Core modulares para 'Las Traes: Guerra de Agua 4D'.
+Shaders GLSL modulares con DOBLE PERFIL para 'Las Traes: Guerra de Agua 4D':
+  - Perfil Desktop OpenGL 3.3 Core  (#version 330 core)
+  - Perfil OpenGL ES 3.0 / Mali-G31 (#version 300 es + precision mediump float;)
+
 Implementa las 11 técnicas gráficas solicitadas, controlables en tiempo real
 mediante uniforms provenientes de `GraphicsSettings` (ULTRA / STREAMING vs R36_NATIVO):
 
@@ -17,11 +20,35 @@ mediante uniforms provenientes de `GraphicsSettings` (ULTRA / STREAMING vs R36_N
   (12) ACES Filmic Tone Mapping (u_use_aces curva Narkowicz ACES + modo PIXEL opcional)
 """
 
+from typing import Dict, Tuple
+
+
+def _header_vert(use_gles: bool) -> str:
+    if use_gles:
+        return (
+            "#version 300 es\n"
+            "precision highp float;\n"
+            "precision highp int;\n"
+        )
+    return "#version 330 core\n"
+
+
+def _header_frag(use_gles: bool) -> str:
+    if use_gles:
+        return (
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "precision highp int;\n"
+            "precision mediump sampler2D;\n"
+            "precision mediump sampler2DArray;\n"
+        )
+    return "#version 330 core\n"
+
+
 # =========================================================================
-# 1. PASE DE SOMBRAS DIRECCIONALES (Depth Map del Sol)
+# Cuerpos de shaders (compartidos limpiamente entre 330 core y 300 es)
 # =========================================================================
-SHADOW_VERT = """
-#version 330 core
+_SHADOW_VERT_BODY = """
 in vec3 in_pos;
 uniform mat4 u_light_vp;
 
@@ -30,18 +57,15 @@ void main() {
 }
 """
 
-SHADOW_FRAG = """
-#version 330 core
+_SHADOW_FRAG_BODY = """
+out vec4 fragColor;
 void main() {
-    // El depth buffer almacena la profundidad automáticamente
+    // El depth buffer almacena la profundidad automáticamente; salida explícita para GLES 3.0
+    fragColor = vec4(1.0);
 }
 """
 
-# =========================================================================
-# 2. CIELO ATMOSFÉRICO + RAYOS VOLUMÉTRICOS DE SOL (10)
-# =========================================================================
-SKY_VERT = """
-#version 330 core
+_SKY_VERT_BODY = """
 in vec2 in_pos;
 out vec2 v_uv;
 void main() {
@@ -50,8 +74,7 @@ void main() {
 }
 """
 
-SKY_FRAG = """
-#version 330 core
+_SKY_FRAG_BODY = """
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -64,7 +87,7 @@ uniform vec3 u_cam_right;
 uniform vec3 u_cam_up;
 uniform float u_tan_half_fov;
 uniform float u_is_ortho;
-uniform float u_time;
+uniform highp float u_time;
 uniform float u_use_vol_fog;
 
 float hash21(vec2 p) {
@@ -94,7 +117,6 @@ void main() {
     }
 
     float h = clamp(rd.y * 1.45 + 0.18, 0.0, 1.0);
-    // Degradado lineal HDR del cielo
     vec3 col = mix(u_sky_bot, u_sky_mid, smoothstep(0.0, 0.42, h));
     col = mix(col, u_sky_top, smoothstep(0.38, 0.96, h));
 
@@ -130,11 +152,7 @@ void main() {
 }
 """
 
-# =========================================================================
-# 3. SHADER PRINCIPAL UNIFICADO: PBR + AGUA + CAUSTICS + SOMBRAS + SSS + FRESNEL + FOG
-# =========================================================================
-PBR_VERT = """
-#version 330 core
+_PBR_VERT_BODY = """
 in vec3 in_pos;
 in vec3 in_norm;
 in vec3 in_tan;
@@ -147,15 +165,15 @@ uniform mat4 u_vp;
 uniform mat4 u_light_vp;
 uniform mat4 u_refl_vp;
 
-out vec3 v_world_pos;
+out highp vec3 v_world_pos;
 out vec3 v_norm;
 out vec3 v_tan;
-out vec2 v_uv;
+out highp vec2 v_uv;
 out vec3 v_color;
 out float v_mat_id;
 out vec4 v_flags;
-out vec4 v_light_pos;
-out vec4 v_refl_pos;
+out highp vec4 v_light_pos;
+out highp vec4 v_refl_pos;
 
 void main() {
     v_world_pos = in_pos;
@@ -171,33 +189,32 @@ void main() {
 }
 """
 
-PBR_FRAG = """
-#version 330 core
-in vec3 v_world_pos;
+_PBR_FRAG_BODY = """
+in highp vec3 v_world_pos;
 in vec3 v_norm;
 in vec3 v_tan;
-in vec2 v_uv;
+in highp vec2 v_uv;
 in vec3 v_color;
 in float v_mat_id;
 in vec4 v_flags; // x=emissive, y=sss, z=fresnel, w=is_water
-in vec4 v_light_pos;
-in vec4 v_refl_pos;
+in highp vec4 v_light_pos;
+in highp vec4 v_refl_pos;
 
 out vec4 fragColor;
 
 uniform sampler2DArray u_normal_arr;
 uniform sampler2DArray u_rough_arr;
 uniform sampler2DArray u_detail_arr;
-uniform sampler2D u_shadow_map;
+uniform highp sampler2D u_shadow_map;
 uniform sampler2D u_refl_tex;
 
-uniform vec3 u_cam_pos;
+uniform highp vec3 u_cam_pos;
 uniform vec3 u_cam_fwd;
 uniform float u_is_ortho;
 uniform vec3 u_sun_dir;
 uniform vec3 u_sky_top;
 uniform vec3 u_sky_bot;
-uniform float u_time;
+uniform highp float u_time;
 uniform float u_is_refl_pass;
 
 // Flags modulares desde GraphicsSettings
@@ -214,18 +231,18 @@ uniform float u_use_caustics;
 
 // Dinámica de escena: charcos (humedad + reflejo), oclusores AO y estaciones de agua (aspersores)
 uniform int u_num_puddles;
-uniform vec4 u_puddles[16];     // (x, y, z, radius)
+uniform highp vec4 u_puddles[16];     // (x, y, z, radius)
 uniform int u_num_occluders;
-uniform vec4 u_occluders[16];   // (x, y, z, radius)
+uniform highp vec4 u_occluders[16];   // (x, y, z, radius)
 uniform int u_num_stations;
-uniform vec4 u_stations[4];     // (x, y, z, radius)
+uniform highp vec4 u_stations[4];     // (x, y, z, radius)
 
 const float PI = 3.14159265;
 
 // (08) Cáusticas animadas procedurales de doble onda de interferencia
-float calc_caustics(vec2 p, float t) {
-    vec2 uv1 = p * 1.25 + vec2(t * 0.42, t * 0.27);
-    vec2 uv2 = p * 1.55 - vec2(t * 0.33, -t * 0.48);
+float calc_caustics(highp vec2 p, highp float t) {
+    highp vec2 uv1 = p * 1.25 + vec2(t * 0.42, t * 0.27);
+    highp vec2 uv2 = p * 1.55 - vec2(t * 0.33, -t * 0.48);
     float w1 = sin(uv1.x * 3.1 + sin(uv1.y * 2.7 + t * 1.3));
     float w2 = sin(uv2.y * 3.4 + cos(uv2.x * 2.9 - t * 1.1));
     float w3 = cos((uv1.x - uv2.y) * 2.4 + t * 0.9);
@@ -234,7 +251,7 @@ float calc_caustics(vec2 p, float t) {
 }
 
 // Ondas suaves para distorsión de reflejo planar y normal del agua
-vec2 water_ripple(vec2 p, float t) {
+vec2 water_ripple(highp vec2 p, highp float t) {
     float r1 = sin(p.x * 4.8 + t * 3.2) * cos(p.y * 4.2 - t * 2.7);
     float r2 = cos((p.x - p.y) * 6.5 + t * 4.1);
     float r3 = sin(length(fract(p * 0.32) - 0.5) * 26.0 - t * 5.2);
@@ -242,21 +259,21 @@ vec2 water_ripple(vec2 p, float t) {
 }
 
 // (05) Sombras direccionales suavizadas con PCF (3x3 ULTRA / 4-tap R36_NATIVO)
-float calc_shadow(vec4 light_pos, vec3 N, vec3 L) {
+float calc_shadow(highp vec4 light_pos, vec3 N, vec3 L) {
     if (u_use_shadows < 0.5 || u_is_refl_pass > 0.5) return 1.0;
-    vec3 proj = light_pos.xyz / max(light_pos.w, 1e-5);
+    highp vec3 proj = light_pos.xyz / max(light_pos.w, 1e-5);
     proj = proj * 0.5 + 0.5;
     if (proj.z > 0.999 || proj.x < 0.01 || proj.x > 0.99 || proj.y < 0.01 || proj.y > 0.99) {
         return 1.0;
     }
-    float bias = max(0.0022 * (1.0 - dot(N, L)), 0.0008);
-    vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
+    highp float bias = max(0.0024 * (1.0 - dot(N, L)), 0.0009);
+    highp vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
     float vis = 0.0;
     if (u_pcf_radius > 0.5) {
         // 3x3 PCF (ULTRA / STREAMING)
         for (int x = -1; x <= 1; ++x) {
             for (int y = -1; y <= 1; ++y) {
-                float d = texture(u_shadow_map, proj.xy + vec2(x, y) * texel * 1.35).r;
+                highp float d = texture(u_shadow_map, proj.xy + vec2(float(x), float(y)) * texel * 1.35).r;
                 vis += (proj.z - bias <= d) ? 1.0 : 0.0;
             }
         }
@@ -268,7 +285,7 @@ float calc_shadow(vec4 light_pos, vec3 N, vec3 L) {
             vec2(-0.75,  0.75), vec2(0.75,  0.75)
         );
         for (int i = 0; i < 4; ++i) {
-            float d = texture(u_shadow_map, proj.xy + offs[i] * texel).r;
+            highp float d = texture(u_shadow_map, proj.xy + offs[i] * texel).r;
             vis += (proj.z - bias <= d) ? 1.0 : 0.0;
         }
         vis *= 0.25;
@@ -329,8 +346,9 @@ void main() {
         : 0.68;
 
     float wetness = 0.0;
-    for (int i = 0; i < u_num_puddles; ++i) {
-        vec4 pd = u_puddles[i];
+    for (int i = 0; i < 16; ++i) {
+        if (i >= u_num_puddles) break;
+        highp vec4 pd = u_puddles[i];
         float dy = abs(v_world_pos.y - pd.y);
         if (dy < 1.35) {
             float d = length(v_world_pos.xz - pd.xz);
@@ -339,8 +357,9 @@ void main() {
             wetness = max(wetness, w);
         }
     }
-    for (int i = 0; i < u_num_stations; ++i) {
-        vec4 st = u_stations[i];
+    for (int i = 0; i < 4; ++i) {
+        if (i >= u_num_stations) break;
+        highp vec4 st = u_stations[i];
         float d = length(v_world_pos.xz - st.xz);
         float w = (1.0 - smoothstep(st.w * 0.45, st.w * 1.35, d)) * (1.0 - smoothstep(0.05, 1.2, v_world_pos.y));
         wetness = max(wetness, w * 0.90);
@@ -372,8 +391,9 @@ void main() {
             ao *= mix(0.50, 1.0, smoothstep(0.0, 0.95, v_world_pos.y));
         }
         if (N_geom.y > 0.55) {
-            for (int i = 0; i < u_num_occluders; ++i) {
-                vec4 oc = u_occluders[i];
+            for (int i = 0; i < 16; ++i) {
+                if (i >= u_num_occluders) break;
+                highp vec4 oc = u_occluders[i];
                 float dy = oc.y - v_world_pos.y;
                 if (dy >= -0.25 && dy < 3.4) {
                     float d = length(v_world_pos.xz - oc.xz);
@@ -399,7 +419,7 @@ void main() {
     float spec_term = ggx_spec(N, V, L, roughness) * (0.28 + 1.45 * wetness + 0.65 * step(4.5, mat_layer));
     vec3 spec_col = sun_col * spec_term * mix(vec3(1.0), vec3(0.85, 0.96, 1.08), wetness) * shadow * NdotL;
 
-    // Luz ambiental hemisférica equilibrada (sombras con contraste azulado limpio)
+    // Luz ambiental hemisférica equilibrada
     vec3 hemi_amb = mix(vec3(0.18, 0.20, 0.26), u_sky_top * 0.46 + vec3(0.10, 0.14, 0.22), N.y * 0.5 + 0.5);
     vec3 direct_diff = albedo * (1.0 - fresnel_schlick * 0.35) * sun_col * NdotL * shadow;
     vec3 color = albedo * hemi_amb * ao + direct_diff + spec_col;
@@ -410,8 +430,8 @@ void main() {
         float back_lit = pow(clamp(dot(V, -H_sss), 0.0, 1.0), 2.5);
         float wrap = max(0.0, (dot(N, L) + 0.55) / 1.55);
         vec3 sss_tint = (mat_layer > 3.5 && mat_layer < 4.5)
-            ? vec3(0.55, 1.15, 0.18)  // Follaje verde-dorado luminoso
-            : vec3(0.28, 0.92, 1.40); // Agua translúcida brillante
+            ? vec3(0.55, 1.15, 0.18)
+            : vec3(0.28, 0.92, 1.40);
         color += sss_tint * (back_lit * 0.95 + wrap * 0.30) * sss_k * (0.45 + 0.55 * shadow);
     }
 
@@ -427,12 +447,11 @@ void main() {
         float refl_f = clamp(mix(0.32, 0.88, pow(1.0 - NdotV, 1.8)) * max(is_water, (wetness - 0.40) * 1.45), 0.0, 0.88);
         vec3 refl_col;
         if (u_use_planar_refl > 0.5) {
-            vec2 ruv = (v_refl_pos.xy / max(v_refl_pos.w, 1e-4)) * 0.5 + 0.5;
+            highp vec2 ruv = (v_refl_pos.xy / max(v_refl_pos.w, 1e-4)) * 0.5 + 0.5;
             ruv += rip * (is_water > 0.5 ? 0.015 : 0.008);
             ruv = clamp(ruv, vec2(0.005), vec2(0.995));
             refl_col = texture(u_refl_tex, ruv).rgb * 1.05;
         } else {
-            // Aproximación ultra-rápida para R36_NATIVO (Mali-G31): cielo reflejado + destello solar
             vec3 R = reflect(-V, N);
             float rh = clamp(R.y * 1.2 + 0.15, 0.0, 1.0);
             refl_col = mix(u_sky_bot * 0.85, u_sky_top, rh);
@@ -462,9 +481,9 @@ void main() {
         float fog_amt = smoothstep(18.0, 58.0, dist) * 0.44 * (0.55 + 0.45 * height_f);
         float mie = pow(max(dot(-V, L), 0.0), 5.0);
         vec3 fog_col = mix(u_sky_bot * 0.88, vec3(1.25, 1.08, 0.82), mie * 0.65);
-        // Bruma luminosa en zonas de aspersores/llaves de agua
         float mist = 0.0;
-        for (int i = 0; i < u_num_stations; ++i) {
+        for (int i = 0; i < 4; ++i) {
+            if (i >= u_num_stations) break;
             vec3 st = u_stations[i].xyz + vec3(0.0, 1.1, 0.0);
             float d_st = length(v_world_pos - st);
             float swirl = 0.65 + 0.35 * sin(v_world_pos.x * 2.5 + u_time * 2.2) * cos(v_world_pos.z * 2.5 - u_time * 1.7);
@@ -473,7 +492,6 @@ void main() {
         color = mix(color, fog_col, fog_amt);
         color += vec3(0.52, 0.88, 1.18) * mist;
     } else {
-        // Niebla atmosférica analítica ultra-ligera en R36_NATIVO
         float fog_amt = smoothstep(24.0, 66.0, dist) * 0.26 * (0.5 + 0.5 * height_f);
         color = mix(color, u_sky_bot * 0.86, fog_amt);
     }
@@ -483,11 +501,7 @@ void main() {
 }
 """
 
-# =========================================================================
-# 4. POST-PROCESADO: EMISSIVE BLOOM (11) + ACES FILMIC TONE MAPPING (12) + PIXEL
-# =========================================================================
-QUAD_VERT = """
-#version 330 core
+_QUAD_VERT_BODY = """
 in vec2 in_pos;
 out vec2 v_uv;
 void main() {
@@ -496,8 +510,7 @@ void main() {
 }
 """
 
-BRIGHT_FRAG = """
-#version 330 core
+_BRIGHT_FRAG_BODY = """
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -513,8 +526,7 @@ void main() {
 }
 """
 
-BLUR_FRAG = """
-#version 330 core
+_BLUR_FRAG_BODY = """
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -534,8 +546,7 @@ void main() {
 }
 """
 
-COMPOSITE_FRAG = """
-#version 330 core
+_COMPOSITE_FRAG_BODY = """
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -577,17 +588,12 @@ void main() {
         mapped = clamp(hdr / (hdr + vec3(1.0)), 0.0, 1.0);
     }
 
-    // Corrección gamma sRGB + ligero realce de contraste tipo consola
     vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
     fragColor = vec4(srgb, 1.0);
 }
 """
 
-# =========================================================================
-# 5. COMPOSICIÓN DE HUD 2D DE PYGAME ENCIMA DEL FRAME TONE-MAPPED
-# =========================================================================
-HUD_FRAG = """
-#version 330 core
+_HUD_FRAG_BODY = """
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -600,3 +606,33 @@ void main() {
     fragColor = hud;
 }
 """
+
+
+def get_shader_sources(use_gles: bool = False) -> Dict[str, Tuple[str, str]]:
+    """
+    Devuelve todos los pares (vertex_shader, fragment_shader) listos para compilar:
+      - use_gles=False -> OpenGL 3.3 Core (#version 330 core)
+      - use_gles=True  -> OpenGL ES 3.00  (#version 300 es + precision mediump float;)
+    """
+    hv = _header_vert(use_gles)
+    hf = _header_frag(use_gles)
+    return {
+        "shadow": (hv + _SHADOW_VERT_BODY, hf + _SHADOW_FRAG_BODY),
+        "sky": (hv + _SKY_VERT_BODY, hf + _SKY_FRAG_BODY),
+        "pbr": (hv + _PBR_VERT_BODY, hf + _PBR_FRAG_BODY),
+        "bright": (hv + _QUAD_VERT_BODY, hf + _BRIGHT_FRAG_BODY),
+        "blur": (hv + _QUAD_VERT_BODY, hf + _BLUR_FRAG_BODY),
+        "comp": (hv + _QUAD_VERT_BODY, hf + _COMPOSITE_FRAG_BODY),
+        "hud": (hv + _QUAD_VERT_BODY, hf + _HUD_FRAG_BODY),
+    }
+
+
+# Compatibilidad hacia atrás (constantes de nivel de módulo en perfil 330 core)
+_DESKTOP_SRCS = get_shader_sources(use_gles=False)
+SHADOW_VERT, SHADOW_FRAG = _DESKTOP_SRCS["shadow"]
+SKY_VERT, SKY_FRAG = _DESKTOP_SRCS["sky"]
+PBR_VERT, PBR_FRAG = _DESKTOP_SRCS["pbr"]
+QUAD_VERT, BRIGHT_FRAG = _DESKTOP_SRCS["bright"]
+_, BLUR_FRAG = _DESKTOP_SRCS["blur"]
+_, COMPOSITE_FRAG = _DESKTOP_SRCS["comp"]
+_, HUD_FRAG = _DESKTOP_SRCS["hud"]

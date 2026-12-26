@@ -9,7 +9,9 @@ Las Traes: Guerra de Agua 4D — Multijugador Wi-Fi LAN (1, 2 o 3 R36 Ultra)
 • 20 modos de juego, 4 mapas JSON, Búnkeres 0/4, POW, armas H/S, Tanque H2O-001 y RTS.
 """
 
+from datetime import datetime
 import os
+import platform
 import sys
 import traceback
 from typing import Optional
@@ -45,13 +47,25 @@ class GuerraAgua4DGame:
     NET_HOST = 1
     NET_JOIN = 2
 
-    def __init__(self, headless: bool = False, use_gl_standalone: bool = False) -> None:
+    def __init__(self, headless: bool = False, use_gl_standalone: bool = False, force_gles_shaders: bool = False) -> None:
         pygame.mixer.pre_init(22050, -16, 1, 1024)
         pygame.init()
         pygame.display.set_caption("Las Traes: Guerra de Agua 4D")
 
         self.headless = headless
+        self.debug_gl_path = os.path.join(BASE_DIR, "debug_gl.log")
+        self._init_gl_log()
+
         is_console = (not headless) and (not os.environ.get("DISPLAY")) and (not os.environ.get("WAYLAND_DISPLAY"))
+        arch = platform.machine().lower()
+        prefer_gles = is_console or arch.startswith(("arm", "aarch64")) or force_gles_shaders
+        self._gl_log(
+            f"[INIT] time={datetime.now().isoformat(timespec='seconds')} "
+            f"python={sys.version.split()[0]} arch={arch} console={is_console} prefer_gles={prefer_gles} "
+            f"SDL_VIDEODRIVER={os.environ.get('SDL_VIDEODRIVER', '')} "
+            f"DISPLAY={os.environ.get('DISPLAY', '')} LD_PRELOAD={os.environ.get('LD_PRELOAD', '')}"
+        )
+
         self.saves = SaveManager(os.path.join(BASE_DIR, "save_data.json"))
 
         # Perfil gráfico: respeta preferencia guardada; por defecto R36_NATIVO en consola y ULTRA en PC
@@ -63,33 +77,27 @@ class GuerraAgua4DGame:
 
         self.gl_renderer = None
         force_cpu = os.environ.get("GUERRA_FORCE_CPU", "0") == "1"
+        if force_cpu:
+            self._gl_log("[GL] GUERRA_FORCE_CPU=1 activo; omitiendo OpenGL/ModernGL.")
 
         if use_gl_standalone and not force_cpu:
             self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
             try:
                 from engine.gl_renderer import ModernGLRenderer
-                self.gl_renderer = ModernGLRenderer(self.gfx_settings, SCREEN_W, SCREEN_H, standalone=True)
-            except Exception as exc:
-                print(f"[GuerraAgua4D] ModernGL standalone falló ({exc}), usando CPU.", flush=True)
-        elif (not headless) and (not force_cpu):
-            try:
-                from engine.gl_renderer import ModernGLRenderer
-                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
-                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
-                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
-                flags = pygame.OPENGL | pygame.DOUBLEBUF
-                if is_console:
-                    pygame.mouse.set_visible(False)
-                    try:
-                        self.display = pygame.display.set_mode((0, 0), flags | pygame.FULLSCREEN)
-                    except Exception:
-                        self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags | pygame.FULLSCREEN)
-                else:
-                    self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
-                self.gl_renderer = ModernGLRenderer(self.gfx_settings, SCREEN_W, SCREEN_H, standalone=False)
-            except Exception as exc:
-                print(f"[GuerraAgua4D] ModernGL no disponible ({exc}), usando CPU HybridRenderer.", flush=True)
+                self.gl_renderer = ModernGLRenderer(
+                    self.gfx_settings,
+                    SCREEN_W,
+                    SCREEN_H,
+                    standalone=True,
+                    prefer_gles=prefer_gles,
+                    force_gles_shaders=force_gles_shaders,
+                    log_fn=self._gl_log,
+                )
+            except Exception:
+                self._gl_log("[GL] ERROR ModernGL standalone:\n" + traceback.format_exc())
                 self.gl_renderer = None
+        elif (not headless) and (not force_cpu):
+            self.gl_renderer = self._init_opengl_window(is_console=is_console, prefer_gles=prefer_gles, force_gles_shaders=force_gles_shaders)
 
         if self.gl_renderer is None:
             if headless:
@@ -110,13 +118,11 @@ class GuerraAgua4DGame:
 
         self.clock = pygame.time.Clock()
 
-        if not headless:
-            backend = "ModernGL" if self.gl_renderer is not None else "CPU"
-            print(
-                f"[GuerraAgua4D] driver={pygame.display.get_driver()} backend={backend} "
-                f"profile={self.gfx_settings.profile} display={self.display.get_size()} console={is_console}",
-                flush=True,
-            )
+        backend = f"ModernGL({self.gl_renderer.shader_profile})" if self.gl_renderer is not None else "CPU"
+        self._gl_log(
+            f"[GuerraAgua4D] driver={pygame.display.get_driver()} backend={backend} "
+            f"profile={self.gfx_settings.profile} display={self.display.get_size()} console={is_console}"
+        )
 
         self.sound = RetroSound(music_on=self.saves.music_on, sfx_on=self.saves.sfx_on)
         self.sprites = SpriteBank()
@@ -136,12 +142,12 @@ class GuerraAgua4DGame:
             play_sfx=self._play_and_sync_sfx,
         )
         self.camera = CameraController()
-        self.renderer = HybridRenderer(self.sprites, self.map_registry)
+        self.renderer = HybridRenderer(self.sprites, self.map_registry, is_console=is_console)
         self.hud = ArcadeHUD(self.sprites)
         self.inputs = InputManager()
 
         if not headless:
-            print(f"[GuerraAgua4D] joysticks={len(self.inputs.joysticks)} maps={len(self.map_registry.maps)}", flush=True)
+            self._gl_log(f"[GuerraAgua4D] joysticks={len(self.inputs.joysticks)} maps={len(self.map_registry.maps)}")
 
         self.state = self.STATE_TITLE
         self.elapsed = 0.0
@@ -150,6 +156,95 @@ class GuerraAgua4DGame:
 
         if not headless:
             self.sound.start_music()
+
+    def _init_gl_log(self) -> None:
+        try:
+            with open(self.debug_gl_path, "w", encoding="utf-8") as fh:
+                fh.write("=== Guerra de Agua 4D — Diagnóstico OpenGL / GLES / ModernGL ===\n")
+        except Exception:
+            pass
+
+    def _gl_log(self, msg: str) -> None:
+        print(msg, flush=True)
+        try:
+            with open(self.debug_gl_path, "a", encoding="utf-8") as fh:
+                fh.write(msg.rstrip("\n") + "\n")
+        except Exception:
+            pass
+
+    def _init_opengl_window(self, is_console: bool, prefer_gles: bool, force_gles_shaders: bool):
+        """
+        Intenta crear ventana Pygame con OpenGL ES 3.0 / 3.2 (EGL para Mali-G31 en ArkOS)
+        o OpenGL 3.3 Core (PC), registrando el traceback completo en consola y debug_gl.log.
+        """
+        try:
+            import numpy as _np
+            import moderngl as _mgl
+            from engine.gl_renderer import ModernGLRenderer
+            self._gl_log(f"[GL] Dependencias OK: moderngl={getattr(_mgl, '__version__', '?')} numpy={getattr(_np, '__version__', '?')}")
+        except Exception:
+            self._gl_log("[GL] ERROR importando moderngl/numpy/ModernGLRenderer:\n" + traceback.format_exc())
+            return None
+
+        es_mask = getattr(pygame, "GL_CONTEXT_PROFILE_ES", 4)
+        core_mask = getattr(pygame, "GL_CONTEXT_PROFILE_CORE", 1)
+
+        if prefer_gles:
+            profiles = [
+                ("GLES 3.0 (EGL Mali-G31)", 3, 0, es_mask, True),
+                ("GLES 3.2 (EGL Mali-G31)", 3, 2, es_mask, True),
+                ("GLES Default", None, None, es_mask, True),
+                ("Desktop OpenGL 3.3 Core", 3, 3, core_mask, False),
+            ]
+        else:
+            profiles = [
+                ("Desktop OpenGL 3.3 Core", 3, 3, core_mask, False),
+                ("GLES 3.0 (EGL)", 3, 0, es_mask, True),
+                ("OpenGL Default", None, None, None, False),
+            ]
+
+        flags = pygame.OPENGL | pygame.DOUBLEBUF
+        for label, maj, minv, mask, use_es in profiles:
+            try:
+                self._gl_log(f"[GL] Probando ventana SDL2: {label} (maj={maj}, min={minv}, mask={mask})")
+                if mask is not None:
+                    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, mask)
+                if maj is not None:
+                    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, maj)
+                if minv is not None:
+                    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, minv)
+                pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+
+                if is_console:
+                    pygame.mouse.set_visible(False)
+                    try:
+                        self.display = pygame.display.set_mode((0, 0), flags | pygame.FULLSCREEN)
+                    except Exception:
+                        self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags | pygame.FULLSCREEN)
+                else:
+                    self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
+
+                self._gl_log(f"[GL] Ventana SDL2 creada OK ({label}): driver={pygame.display.get_driver()} size={self.display.get_size()}")
+                renderer = ModernGLRenderer(
+                    self.gfx_settings,
+                    SCREEN_W,
+                    SCREEN_H,
+                    standalone=False,
+                    prefer_gles=use_es,
+                    force_gles_shaders=force_gles_shaders or use_es,
+                    log_fn=self._gl_log,
+                )
+                return renderer
+            except Exception:
+                self._gl_log(f"[GL] FALLÓ perfil '{label}':\n" + traceback.format_exc())
+                try:
+                    pygame.display.quit()
+                    pygame.display.init()
+                except Exception:
+                    pass
+
+        self._gl_log("[GL] Todos los perfiles OpenGL/GLES fallaron; activando respaldo CPU texturizado.")
+        return None
 
     def toggle_graphics_profile(self) -> None:
         """Alterna en tiempo real entre ULTRA / STREAMING y R36_NATIVO."""

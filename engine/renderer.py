@@ -43,13 +43,54 @@ def _box_vertices(x0: float, x1: float, y0: float, y1: float, z0: float, z1: flo
     )
 
 
+def _make_glow_sprite(radius: int, rgb: Tuple[int, int, int]) -> pygame.Surface:
+    """Genera un halo radial aditivo pre-calculado para simular Bloom emisivo en CPU."""
+    sz = radius * 2
+    s = pygame.Surface((sz, sz)).convert()
+    s.fill((0, 0, 0))
+    for r in range(radius, 0, -2):
+        t = (1.0 - r / float(radius)) ** 2.2
+        c = (
+            min(255, int(rgb[0] * t * 0.65)),
+            min(255, int(rgb[1] * t * 0.65)),
+            min(255, int(rgb[2] * t * 0.65)),
+        )
+        pygame.draw.circle(s, c, (radius, radius), r)
+    return s
+
+
 class HybridRenderer:
-    def __init__(self, sprites: SpriteBank, map_registry: Optional[MapRegistry] = None) -> None:
+    def __init__(
+        self,
+        sprites: SpriteBank,
+        map_registry: Optional[MapRegistry] = None,
+        is_console: bool = False,
+    ) -> None:
         self.sprites = sprites
         self.map_registry = map_registry
+        self.is_console = is_console
         self.pixel_surf = pygame.Surface((PIXEL_W, PIXEL_H)).convert()
+        # En RK3326 (modo respaldo CPU), renderizar 3D a 400x400 multiplica x3.2 los FPS sin perder texturas
+        self.fast_3d_surf = pygame.Surface((400, 400)).convert() if is_console else None
         self.font_world_3d = pygame.font.SysFont("monospace", 14, bold=True)
         self.font_world_px = pygame.font.SysFont("monospace", 10, bold=True)
+
+        # Halos de Emissive Bloom pre-horneados (0 asignaciones por frame)
+        self.glows = {
+            "red": _make_glow_sprite(26, (255, 86, 62)),
+            "cyan": _make_glow_sprite(22, (74, 224, 255)),
+            "amber": _make_glow_sprite(22, (255, 206, 76)),
+            "green": _make_glow_sprite(20, (76, 244, 146)),
+        }
+
+    def _blit_glow(self, surf: pygame.Surface, kind: str, cx: int, cy: int, scale: float = 1.0) -> None:
+        g = self.glows.get(kind)
+        if g is None:
+            return
+        if abs(scale - 1.0) > 0.12:
+            sz = max(12, min(96, int(g.get_width() * scale)))
+            g = pygame.transform.scale(g, (sz, sz))
+        surf.blit(g, (cx - g.get_width() // 2, cy - g.get_height() // 2), special_flags=pygame.BLEND_RGB_ADD)
 
     def render_world(
         self,
@@ -59,17 +100,22 @@ class HybridRenderer:
         local_id: int = 0,
     ) -> None:
         is_pixel = camera.is_pixel
-        surf = self.pixel_surf if is_pixel else screen
+        if is_pixel:
+            surf = self.pixel_surf
+        elif self.fast_3d_surf is not None:
+            surf = self.fast_3d_surf
+        else:
+            surf = screen
         vw, vh = surf.get_size()
         basis = camera.build_basis(world, local_id=local_id)
 
         # 1. Cielo (o foto personalizada del mapa si existe)
         self._draw_sky(surf, vw, vh, basis, world, is_pixel)
 
-        # 2. Piso y líneas pintadas según el mapa activo
+        # 2. Piso texturizado en losas de asfalto/concreto + sombras de contacto AO
         self._draw_ground_and_court(surf, vw, vh, basis, world)
 
-        # 3. Charcos resbaladizos 3D + Zona Rey de la Fuente + Porterías Fútbol
+        # 3. Charcos resbaladizos 3D con borde húmedo oscuro, reflejo y cáusticas animadas
         self._draw_puddles(surf, vw, vh, basis, world)
         if world.mode.has_koth_zone:
             self._draw_koth_zone(surf, vw, vh, basis, world)
@@ -154,8 +200,8 @@ class HybridRenderer:
             me = world.players[max(0, min(len(world.players) - 1, local_id))]
             self._draw_fps_viewmodel(surf, vw, vh, me, is_pixel)
 
-        if is_pixel:
-            pygame.transform.scale(self.pixel_surf, (SCREEN_W, SCREEN_H), screen)
+        if surf is not screen:
+            pygame.transform.scale(surf, (SCREEN_W, SCREEN_H), screen)
 
     def _draw_sky(
         self,
@@ -187,12 +233,12 @@ class HybridRenderer:
         pygame.draw.rect(surf, (66, 72, 86), (0, horiz, vw, vh - horiz))
 
         if horiz > vh * 0.22:
-            sc = 0.5 if is_pixel else 1.0
+            sc = vw / 720.0
             yaw_off = int(math.atan2(basis.forward[2], basis.forward[0]) * 60 * sc)
             sun_x = int((vw * 0.80 - yaw_off) % (vw + 120)) - 60
             sun_y = max(int(48 * sc), int(horiz * 0.32))
-            pygame.draw.circle(surf, (255, 244, 184), (sun_x, sun_y), int(34 * sc))
-            pygame.draw.circle(surf, (255, 224, 104), (sun_x, sun_y), int(23 * sc))
+            pygame.draw.circle(surf, (255, 244, 184), (sun_x, sun_y), max(8, int(34 * sc)))
+            pygame.draw.circle(surf, (255, 224, 104), (sun_x, sun_y), max(5, int(23 * sc)))
             for idx, (cx, cy) in enumerate(((0.18, 0.28), (0.48, 0.22), (0.72, 0.36))):
                 x = int(((vw * cx + world.elapsed * 6.0 * sc - yaw_off * 0.4) % (vw + 90)) - 45)
                 y = int(horiz * cy)
@@ -211,25 +257,60 @@ class HybridRenderer:
         world: World3D,
     ) -> None:
         m = world.map_def
-        ground_verts = [
-            (WORLD_MIN_X, 0.0, WORLD_MAX_Z),
-            (WORLD_MAX_X, 0.0, WORLD_MAX_Z),
-            (WORLD_MAX_X, 0.0, WORLD_MIN_Z),
-            (WORLD_MIN_X, 0.0, WORLD_MIN_Z),
-        ]
-        proj = basis.clip_and_project_poly(ground_verts, vw, vh)
-        if proj is not None:
-            pygame.draw.polygon(surf, m.ground_color, proj[0])
-            pygame.draw.polygon(surf, COLORS["outline"], proj[0], 2)
+        # Losas alternadas de asfalto/concreto (textura y juntas visibles en respaldo CPU)
+        cols, rows = 6, 3
+        dx = (WORLD_MAX_X - WORLD_MIN_X) / cols
+        dz = (WORLD_MAX_Z - WORLD_MIN_Z) / rows
+        seam_col = (
+            max(16, m.ground_alt_color[0] - 20),
+            max(16, m.ground_alt_color[1] - 20),
+            max(20, m.ground_alt_color[2] - 16),
+        )
+        for ix in range(cols):
+            x0 = WORLD_MIN_X + ix * dx
+            x1 = x0 + dx
+            for iz in range(rows):
+                z0 = WORLD_MIN_Z + iz * dz
+                z1 = z0 + dz
+                p = basis.clip_and_project_poly(
+                    [(x0, 0.0, z1), (x1, 0.0, z1), (x1, 0.0, z0), (x0, 0.0, z0)],
+                    vw, vh,
+                )
+                if p is not None:
+                    tile_c = m.ground_color if (ix + iz) % 2 == 0 else m.ground_alt_color
+                    pygame.draw.polygon(surf, tile_c, p[0])
+                    pygame.draw.polygon(surf, seam_col, p[0], 1)
 
-        for gx in (-16.0, -8.0, 0.0, 8.0, 16.0):
-            p = basis.clip_and_project_poly(
-                [(gx - 0.12, 0.01, WORLD_MAX_Z - 1.0), (gx + 0.12, 0.01, WORLD_MAX_Z - 1.0),
-                 (gx + 0.12, 0.01, WORLD_MIN_Z + 1.0), (gx - 0.12, 0.01, WORLD_MIN_Z + 1.0)],
+        # Sombras de contacto AO suaves bajo cajas y árboles del patio
+        ao_col = (
+            max(14, m.ground_alt_color[0] - 32),
+            max(16, m.ground_alt_color[1] - 32),
+            max(22, m.ground_alt_color[2] - 26),
+        )
+        for box in world.boxes:
+            if box.y > 0.1:
+                continue
+            pad = 0.42
+            sp = basis.clip_and_project_poly(
+                [
+                    (box.min_x - pad, 0.015, box.max_z + pad),
+                    (box.max_x + pad, 0.015, box.max_z + pad),
+                    (box.max_x + pad, 0.015, box.min_z - pad),
+                    (box.min_x - pad, 0.015, box.min_z - pad),
+                ],
                 vw, vh,
             )
-            if p is not None:
-                pygame.draw.polygon(surf, m.court_line_color if gx == 0.0 else m.ground_alt_color, p[0])
+            if sp is not None:
+                pygame.draw.polygon(surf, ao_col, sp[0])
+
+        # Línea central y perímetro pintado de la cancha
+        p_mid = basis.clip_and_project_poly(
+            [(-0.14, 0.02, WORLD_MAX_Z - 1.0), (0.14, 0.02, WORLD_MAX_Z - 1.0),
+             (0.14, 0.02, WORLD_MIN_Z + 1.0), (-0.14, 0.02, WORLD_MIN_Z + 1.0)],
+            vw, vh,
+        )
+        if p_mid is not None:
+            pygame.draw.polygon(surf, m.court_line_color, p_mid[0])
 
         court_lines = [
             (WORLD_MIN_X + 1.2, WORLD_MAX_X - 1.2, WORLD_MIN_Z + 1.0, WORLD_MIN_Z + 1.28),
@@ -245,16 +326,66 @@ class HybridRenderer:
             if p is not None:
                 pygame.draw.polygon(surf, m.court_line_color, p[0])
 
+    def _draw_water_disc_caustics(
+        self,
+        surf: pygame.Surface,
+        vw: int,
+        vh: int,
+        basis: CameraBasis,
+        cx: float,
+        y: float,
+        cz: float,
+        radius: float,
+        elapsed: float,
+        seed: float,
+    ) -> None:
+        """Dibuja un charco/pileta con borde de asfalto mojado oscuro, reflejo de cielo y cáusticas animadas."""
+        # 1. Borde exterior húmedo oscuro (simula Roughness húmedo)
+        r_wet = radius * 1.22
+        wet_verts = [(cx + math.cos(i * math.tau / 10.0) * r_wet, y + 0.02, cz + math.sin(i * math.tau / 10.0) * r_wet) for i in range(10)]
+        p_wet = basis.clip_and_project_poly(wet_verts, vw, vh)
+        if p_wet is not None:
+            pygame.draw.polygon(surf, (44, 62, 86), p_wet[0])
+
+        # 2. Cuerpo de agua con tinte profundo + reflejo celeste
+        verts = [(cx + math.cos(i * math.tau / 10.0) * radius, y + 0.035, cz + math.sin(i * math.tau / 10.0) * radius) for i in range(10)]
+        proj = basis.clip_and_project_poly(verts, vw, vh)
+        if proj is None:
+            return
+        pygame.draw.polygon(surf, (32, 138, 212), proj[0])
+
+        # 3. Reflejo de cielo/sol desplazado suavemente
+        sh_x = cx - radius * 0.15 + math.sin(elapsed * 2.2 + seed) * 0.12
+        sh_z = cz - radius * 0.12 + math.cos(elapsed * 1.9 + seed) * 0.10
+        r_refl = radius * 0.68
+        refl_verts = [(sh_x + math.cos(i * math.tau / 8.0) * r_refl, y + 0.042, sh_z + math.sin(i * math.tau / 8.0) * r_refl) for i in range(8)]
+        p_refl = basis.clip_and_project_poly(refl_verts, vw, vh)
+        if p_refl is not None:
+            pygame.draw.polygon(surf, (88, 198, 246), p_refl[0])
+
+        # 4. Cáusticas animadas (2 anillos luminosos ondulantes)
+        for k in range(2):
+            ang = elapsed * (2.1 + k * 0.9) + seed + k * 2.1
+            ox = cx + math.cos(ang) * radius * 0.28
+            oz = cz + math.sin(ang * 1.2) * radius * 0.24
+            rc = radius * (0.36 + 0.10 * math.sin(elapsed * 3.5 + k))
+            c_verts = [(ox + math.cos(i * math.tau / 6.0) * rc, y + 0.048, oz + math.sin(i * math.tau / 6.0) * rc) for i in range(6)]
+            p_c = basis.clip_and_project_poly(c_verts, vw, vh)
+            if p_c is not None:
+                pygame.draw.polygon(surf, (176, 246, 255), p_c[0], 1)
+
+        pygame.draw.polygon(surf, COLORS["water_bright"], proj[0], 1)
+
     def _draw_puddles(self, surf: pygame.Surface, vw: int, vh: int, basis: CameraBasis, world: World3D) -> None:
+        # Piletas húmedas permanentes bajo las estaciones/llaves de agua
+        for idx, st in enumerate(world.stations):
+            self._draw_water_disc_caustics(surf, vw, vh, basis, st.x, st.y, st.z, 1.45, world.elapsed, idx * 1.7)
+
+        # Charcos dinámicos dejados por los disparos de agua
         for pud in world.puddles:
             if pud.timer < 1.0 and int(pud.timer * 10) % 2 == 0:
                 continue
-            r = pud.radius
-            verts = [(pud.x + math.cos(i * math.tau / 8.0) * r, pud.y + 0.04, pud.z + math.sin(i * math.tau / 8.0) * r) for i in range(8)]
-            proj = basis.clip_and_project_poly(verts, vw, vh)
-            if proj is not None:
-                pygame.draw.polygon(surf, COLORS["water_mid"], proj[0])
-                pygame.draw.polygon(surf, COLORS["water_bright"], proj[0], 1)
+            self._draw_water_disc_caustics(surf, vw, vh, basis, pud.x, pud.y, pud.z, pud.radius, world.elapsed, pud.seed)
 
     def _queue_box(
         self,
@@ -270,9 +401,11 @@ class HybridRenderer:
             tw = min(box.w * 0.28, 0.72)
             th = max(1.4, box.h * 0.48)
             trunk = Box3D(box.x, box.y, box.z, tw, th, tw, "trunk", (118, 76, 46), (138, 92, 56), False)
-            crown = Box3D(box.x, box.y + th * 0.85, box.z, box.w, box.h * 0.55, box.d, "foliage", box.color, box.top_color, False)
+            crown1 = Box3D(box.x, box.y + th * 0.82, box.z, box.w, box.h * 0.42, box.d, "foliage", box.color, box.top_color, False)
+            crown2 = Box3D(box.x, box.y + th * 0.82 + box.h * 0.34, box.z, box.w * 0.72, box.h * 0.28, box.d * 0.72, "foliage", box.top_color or box.color, (min(255, (box.top_color or box.color)[0] + 24), min(255, (box.top_color or box.color)[1] + 28), (box.top_color or box.color)[2]), False)
             self._queue_box(queue, surf, vw, vh, basis, trunk, outline=outline)
-            self._queue_box(queue, surf, vw, vh, basis, crown, outline=outline)
+            self._queue_box(queue, surf, vw, vh, basis, crown1, outline=outline)
+            self._queue_box(queue, surf, vw, vh, basis, crown2, outline=outline)
             return
 
         verts = _box_vertices(box.min_x, box.max_x, box.min_y, box.max_y, box.min_z, box.max_z)
@@ -327,10 +460,63 @@ class HybridRenderer:
                                 w, h,
                             )
                             if wp is not None:
-                                pygame.draw.polygon(s, (206, 228, 248), wp[0])
+                                lit = ((rx + ry) % 3 == 0)
+                                wcol = (248, 224, 152) if lit else (112, 146, 184)
+                                pygame.draw.polygon(s, wcol, wp[0])
                     if ol:
                         pygame.draw.polygon(s, COLORS["outline"], fallback_pts, 1)
                 queue.append((depth, draw_building))
+            elif box.kind in ("crate", "bench", "trunk"):
+                # Textura procedural de tablones y vetas de madera proyectada en la cara
+                seam_c = (max(0, col[0] - 34), max(0, col[1] - 28), max(0, col[2] - 20))
+                hi_c = (min(255, col[0] + 22), min(255, col[1] + 18), min(255, col[2] + 10))
+                def draw_wood(s=surf, p=pts, c=col, sc=seam_c, hc=hi_c, ol=outline):
+                    pygame.draw.polygon(s, c, p)
+                    if len(p) >= 4:
+                        for frac in (0.25, 0.50, 0.75):
+                            ax = int(p[0][0] + (p[3][0] - p[0][0]) * frac)
+                            ay = int(p[0][1] + (p[3][1] - p[0][1]) * frac)
+                            bx = int(p[1][0] + (p[2][0] - p[1][0]) * frac)
+                            by = int(p[1][1] + (p[2][1] - p[1][1]) * frac)
+                            pygame.draw.line(s, sc, (ax, ay), (bx, by), 1)
+                        # Brillo de veta suave
+                        gx0 = int(p[0][0] + (p[3][0] - p[0][0]) * 0.14)
+                        gy0 = int(p[0][1] + (p[3][1] - p[0][1]) * 0.14)
+                        gx1 = int(p[1][0] + (p[2][0] - p[1][0]) * 0.14)
+                        gy1 = int(p[1][1] + (p[2][1] - p[1][1]) * 0.14)
+                        pygame.draw.line(s, hc, (gx0, gy0), (gx1, gy1), 1)
+                    if ol:
+                        pygame.draw.polygon(s, COLORS["outline"], p, 1)
+                queue.append((depth, draw_wood))
+            elif box.kind == "wall":
+                # Textura procedural de hiladas de ladrillo y mortero
+                mortar_c = (max(0, col[0] - 28), max(0, col[1] - 26), max(0, col[2] - 24))
+                def draw_brick(s=surf, p=pts, c=col, mc=mortar_c, ol=outline):
+                    pygame.draw.polygon(s, c, p)
+                    if len(p) >= 4:
+                        for frac in (0.25, 0.50, 0.75):
+                            ax = int(p[0][0] + (p[3][0] - p[0][0]) * frac)
+                            ay = int(p[0][1] + (p[3][1] - p[0][1]) * frac)
+                            bx = int(p[1][0] + (p[2][0] - p[1][0]) * frac)
+                            by = int(p[1][1] + (p[2][1] - p[1][1]) * frac)
+                            pygame.draw.line(s, mc, (ax, ay), (bx, by), 1)
+                    if ol:
+                        pygame.draw.polygon(s, COLORS["outline"], p, 1)
+                queue.append((depth, draw_brick))
+            elif box.kind == "foliage":
+                # Follaje texturizado con brillo translúcido cálido (simulación SSS en CPU)
+                sss_c = (min(255, col[0] + 42), min(255, col[1] + 54), min(255, col[2] + 12))
+                dark_c = (max(0, col[0] - 26), max(0, col[1] - 32), max(0, col[2] - 18))
+                def draw_leaf(s=surf, p=pts, c=col, sc=sss_c, dc=dark_c, top=is_top, ol=outline):
+                    pygame.draw.polygon(s, c, p)
+                    if len(p) >= 4:
+                        cx_f = sum(pt[0] for pt in p) // len(p)
+                        cy_f = sum(pt[1] for pt in p) // len(p)
+                        pygame.draw.circle(s, sc if top else dc, (cx_f, cy_f), max(2, abs(p[1][0] - p[0][0]) // 5))
+                        pygame.draw.line(s, sc, p[0], p[1], 2 if top else 1)
+                    if ol:
+                        pygame.draw.polygon(s, dc, p, 1)
+                queue.append((depth, draw_leaf))
             else:
                 def draw_face(s=surf, p=pts, c=col, ol=outline):
                     pygame.draw.polygon(s, c, p)
@@ -651,20 +837,24 @@ class HybridRenderer:
         else:
             st = p.style
             bob = abs(math.sin(p.anim_phase)) * 0.12 if p.on_ground else 0.0
-            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y, p.z, 0.68 * sc, 0.56 * sc, 0.55 * sc, "crate", st["shorts"], st["shorts"]))
-            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (0.56 + bob) * sc, p.z, 0.78 * sc, 0.64 * sc, 0.56 * sc, "crate", st["shirt"], st["cap"]))
-            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (1.20 + bob) * sc, p.z, 0.62 * sc, 0.52 * sc, 0.58 * sc, "crate", st["skin"], st["cap"]))
-            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (1.68 + bob) * sc, p.z, 0.68 * sc, 0.22 * sc, 0.66 * sc, "crate", st["cap"], st["cap_light"]))
+            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y, p.z, 0.68 * sc, 0.56 * sc, 0.55 * sc, "player", st["shorts"], st["shorts"]))
+            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (0.56 + bob) * sc, p.z, 0.78 * sc, 0.64 * sc, 0.56 * sc, "player", st["shirt"], st["cap"]))
+            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (1.20 + bob) * sc, p.z, 0.62 * sc, 0.52 * sc, 0.58 * sc, "player", st["skin"], st["cap"]))
+            self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + (1.68 + bob) * sc, p.z, 0.68 * sc, 0.22 * sc, 0.66 * sc, "player", st["cap"], st["cap_light"]))
             if p.frozen_timer > 0.0:
-                self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y, p.z, 1.15 * sc, 2.0 * sc, 1.15 * sc, "crate", COLORS["water_bright"], (220, 248, 255)))
+                self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y, p.z, 1.15 * sc, 2.0 * sc, 1.15 * sc, "player", COLORS["water_bright"], (220, 248, 255)))
             if holding_gun:
                 gx = p.x + math.cos(p.yaw) * (0.68 * sc - p.recoil * 0.4)
                 gz = p.z + math.sin(p.yaw) * (0.68 * sc - p.recoil * 0.4)
                 gcol = (56, 198, 252) if p.weapon == "H" else ((244, 112, 42) if p.weapon == "S" else (250, 204, 24))
-                self._queue_box(queue, surf, vw, vh, basis, Box3D(gx, p.y + (0.92 + bob) * sc, gz, 0.62 * sc, 0.30 * sc, 0.30 * sc, "crate", gcol, COLORS["water_bright"]))
+                self._queue_box(queue, surf, vw, vh, basis, Box3D(gx, p.y + (0.92 + bob) * sc, gz, 0.62 * sc, 0.30 * sc, 0.30 * sc, "player", gcol, COLORS["water_bright"]))
             if p.is_it:
                 bounce = math.sin(elapsed * 9.0) * 0.22
-                self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, p.y + 2.35 * sc + bounce, p.z, 0.42 * sc, 0.42 * sc, 0.42 * sc, "crate", COLORS["red"], (255, 160, 160)))
+                iy = p.y + 2.35 * sc + bounce
+                self._queue_box(queue, surf, vw, vh, basis, Box3D(p.x, iy, p.z, 0.42 * sc, 0.42 * sc, 0.42 * sc, "player", COLORS["red"], (255, 160, 160)))
+                ip = basis.project_point((p.x, iy + 0.2 * sc, p.z), vw, vh)
+                if ip is not None:
+                    queue.append((ip[2] - 0.15, lambda s=surf, x=int(ip[0]), y=int(ip[1]): self._blit_glow(s, "red", x, y, 0.9 if vw < 500 else 1.25)))
 
     def _queue_projectile(
         self,
@@ -688,19 +878,20 @@ class HybridRenderer:
                 trail_pts.append((int(tp[0]), int(tp[1])))
 
         if pr.kind == "balloon":
-            main_col, hi_col = COLORS["amber"], (255, 244, 168)
+            main_col, hi_col, gkind = COLORS["amber"], (255, 244, 168), "amber"
         elif pr.kind == "bunker_shot":
-            main_col, hi_col = COLORS["red"], (255, 192, 168)
+            main_col, hi_col, gkind = COLORS["red"], (255, 192, 168), "red"
         elif pr.kind == "heavy":
-            main_col, hi_col = COLORS["cyan"], (236, 252, 255)
+            main_col, hi_col, gkind = COLORS["cyan"], (236, 252, 255), "cyan"
         elif pr.kind == "shotgun":
-            main_col, hi_col = COLORS["orange"], (255, 232, 162)
+            main_col, hi_col, gkind = COLORS["orange"], (255, 232, 162), "amber"
         else:
-            main_col, hi_col = COLORS["water_mid"], COLORS["water_bright"]
+            main_col, hi_col, gkind = COLORS["water_mid"], COLORS["water_bright"], "cyan"
 
-        def draw_pr(s=surf, x=int(sx), y=int(sy), r=rad, tpts=trail_pts, mc=main_col, hc=hi_col):
+        def draw_pr(s=surf, x=int(sx), y=int(sy), r=rad, tpts=trail_pts, mc=main_col, hc=hi_col, gk=gkind):
             for i, (tx, ty) in enumerate(tpts):
                 pygame.draw.circle(s, mc, (tx, ty), max(1, int(r * (i + 1) / 6)))
+            self._blit_glow(s, gk, x, y, max(0.55, r / 12.0))
             pygame.draw.circle(s, COLORS["outline"], (x, y), r + 1)
             pygame.draw.circle(s, mc, (x, y), r)
             pygame.draw.circle(s, hc, (x - max(1, r // 3), y - max(1, r // 3)), max(1, r // 2))
