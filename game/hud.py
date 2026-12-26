@@ -98,6 +98,7 @@ class ArcadeHUD:
         camera: CameraController,
         fps: float,
         local_id: int = 0,
+        gfx_label: str = "",
     ) -> None:
         me = world.players[max(0, min(len(world.players) - 1, local_id))]
         it_p = next((p for p in world.players if p.is_it), me)
@@ -185,7 +186,8 @@ class ArcadeHUD:
 
         bk_s = self.f_xs.render(mid_sub, False, sub_col)
         screen.blit(bk_s, (363 - bk_s.get_width() // 2, 50))
-        fps_s = self.f_xs.render(f"{int(fps):02d}FPS·{camera.render_style}", False, COLORS["cyan"])
+        fps_txt = f"{int(fps):02d}FPS·{camera.render_style}" + (f"·{gfx_label}" if gfx_label else "")
+        fps_s = self.f_xs.render(fps_txt, False, COLORS["cyan"])
         screen.blit(fps_s, (363 - fps_s.get_width() // 2, 63))
 
         # --- Panel Superior Derecho (Tiempo IT o Score según el modo) ---
@@ -489,24 +491,33 @@ class ArcadeHUD:
         back = self.f_sm.render("ESC / B : Cancelar y volver al título", False, COLORS["muted"])
         screen.blit(back, (SCREEN_W // 2 - back.get_width() // 2, box.bottom - 34))
 
-    def draw_pause(self, screen: pygame.Surface, music_on: bool = True, sfx_on: bool = True) -> None:
+    def draw_pause(
+        self,
+        screen: pygame.Surface,
+        music_on: bool = True,
+        sfx_on: bool = True,
+        gfx_profile: str = "ULTRA / STREAMING",
+        gl_active: bool = False,
+    ) -> None:
         overlay = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
         overlay.fill((10, 16, 30, 170))
         screen.blit(overlay, (0, 0))
-        box = pygame.Rect(136, 212, 448, 272)
+        box = pygame.Rect(116, 196, 488, 308)
         pygame.draw.rect(screen, (24, 32, 52), box, border_radius=10)
         pygame.draw.rect(screen, COLORS["cyan"], box, 2, border_radius=10)
         t = self.f_title.render("PAUSA", False, COLORS["water_bright"])
-        screen.blit(t, (SCREEN_W // 2 - t.get_width() // 2, box.y + 20))
+        screen.blit(t, (SCREEN_W // 2 - t.get_width() // 2, box.y + 18))
+        backend_tag = "GL" if gl_active else "CPU"
         for i, line in enumerate((
             "ESC / P / START : Continuar",
             "1-8 / L1 / R1   : Cambiar cámara",
             "TAB / L2        : Alternar PIXEL / 3D",
+            f"F2 / G / Y      : Gráficos [{gfx_profile[:14]} · {backend_tag}]",
             f"M               : Música [{'ON' if music_on else 'OFF'}]",
             f"N               : Efectos SFX [{'ON' if sfx_on else 'OFF'}]",
             "R / Q           : Reiniciar / Elegir modo",
         )):
-            screen.blit(self.f_sm.render(line, False, COLORS["white"]), (box.x + 36, box.y + 82 + i * 28))
+            screen.blit(self.f_sm.render(line, False, COLORS["amber"] if i == 3 else COLORS["white"]), (box.x + 28, box.y + 78 + i * 29))
 
     def draw_gameover(self, screen: pygame.Surface, world: World3D, elapsed: float, new_record: bool = False) -> None:
         overlay = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)

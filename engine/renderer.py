@@ -266,6 +266,15 @@ class HybridRenderer:
         box: Box3D,
         outline: bool = True,
     ) -> None:
+        if box.kind == "tree":
+            tw = min(box.w * 0.28, 0.72)
+            th = max(1.4, box.h * 0.48)
+            trunk = Box3D(box.x, box.y, box.z, tw, th, tw, "trunk", (118, 76, 46), (138, 92, 56), False)
+            crown = Box3D(box.x, box.y + th * 0.85, box.z, box.w, box.h * 0.55, box.d, "foliage", box.color, box.top_color, False)
+            self._queue_box(queue, surf, vw, vh, basis, trunk, outline=outline)
+            self._queue_box(queue, surf, vw, vh, basis, crown, outline=outline)
+            return
+
         verts = _box_vertices(box.min_x, box.max_x, box.min_y, box.max_y, box.min_z, box.max_z)
         cam_pos = basis.pos
 

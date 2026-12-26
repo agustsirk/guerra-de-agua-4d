@@ -21,6 +21,7 @@ if BASE_DIR not in sys.path:
 
 from config import FPS, SCREEN_H, SCREEN_W
 from engine.camera import CameraController
+from engine.graphics_settings import GraphicsSettings, PROFILE_R36, PROFILE_ULTRA
 from engine.maps import MapRegistry
 from engine.renderer import HybridRenderer
 from engine.sprites import SpriteBank
@@ -44,34 +45,79 @@ class GuerraAgua4DGame:
     NET_HOST = 1
     NET_JOIN = 2
 
-    def __init__(self, headless: bool = False) -> None:
+    def __init__(self, headless: bool = False, use_gl_standalone: bool = False) -> None:
         pygame.mixer.pre_init(22050, -16, 1, 1024)
         pygame.init()
         pygame.display.set_caption("Las Traes: Guerra de Agua 4D")
 
+        self.headless = headless
         is_console = (not headless) and (not os.environ.get("DISPLAY")) and (not os.environ.get("WAYLAND_DISPLAY"))
-        if headless:
-            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
-        elif is_console:
-            pygame.mouse.set_visible(False)
-            try:
-                self.display = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-            except Exception:
-                self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), pygame.FULLSCREEN)
-        else:
-            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        self.saves = SaveManager(os.path.join(BASE_DIR, "save_data.json"))
 
-        self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
+        # Perfil gráfico: respeta preferencia guardada; por defecto R36_NATIVO en consola y ULTRA en PC
+        saved_prof = self.saves.graphics_profile
+        if saved_prof in (PROFILE_ULTRA, PROFILE_R36):
+            self.gfx_settings = GraphicsSettings.r36_native() if saved_prof == PROFILE_R36 else GraphicsSettings.ultra()
+        else:
+            self.gfx_settings = GraphicsSettings.r36_native() if is_console else GraphicsSettings.ultra()
+
+        self.gl_renderer = None
+        force_cpu = os.environ.get("GUERRA_FORCE_CPU", "0") == "1"
+
+        if use_gl_standalone and not force_cpu:
+            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+            try:
+                from engine.gl_renderer import ModernGLRenderer
+                self.gl_renderer = ModernGLRenderer(self.gfx_settings, SCREEN_W, SCREEN_H, standalone=True)
+            except Exception as exc:
+                print(f"[GuerraAgua4D] ModernGL standalone falló ({exc}), usando CPU.", flush=True)
+        elif (not headless) and (not force_cpu):
+            try:
+                from engine.gl_renderer import ModernGLRenderer
+                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3)
+                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 3)
+                pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE)
+                flags = pygame.OPENGL | pygame.DOUBLEBUF
+                if is_console:
+                    pygame.mouse.set_visible(False)
+                    try:
+                        self.display = pygame.display.set_mode((0, 0), flags | pygame.FULLSCREEN)
+                    except Exception:
+                        self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags | pygame.FULLSCREEN)
+                else:
+                    self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
+                self.gl_renderer = ModernGLRenderer(self.gfx_settings, SCREEN_W, SCREEN_H, standalone=False)
+            except Exception as exc:
+                print(f"[GuerraAgua4D] ModernGL no disponible ({exc}), usando CPU HybridRenderer.", flush=True)
+                self.gl_renderer = None
+
+        if self.gl_renderer is None:
+            if headless:
+                self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+            elif is_console:
+                pygame.mouse.set_visible(False)
+                try:
+                    self.display = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                except Exception:
+                    self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H), pygame.FULLSCREEN)
+            else:
+                self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+            self.screen = pygame.Surface((SCREEN_W, SCREEN_H)).convert()
+            self.hud_surf = self.screen
+        else:
+            self.screen = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+            self.hud_surf = self.screen
+
         self.clock = pygame.time.Clock()
 
         if not headless:
+            backend = "ModernGL" if self.gl_renderer is not None else "CPU"
             print(
-                f"[GuerraAgua4D] driver={pygame.display.get_driver()} "
-                f"display={self.display.get_size()} console={is_console}",
+                f"[GuerraAgua4D] driver={pygame.display.get_driver()} backend={backend} "
+                f"profile={self.gfx_settings.profile} display={self.display.get_size()} console={is_console}",
                 flush=True,
             )
 
-        self.saves = SaveManager(os.path.join(BASE_DIR, "save_data.json"))
         self.sound = RetroSound(music_on=self.saves.music_on, sfx_on=self.saves.sfx_on)
         self.sprites = SpriteBank()
         self.map_registry = MapRegistry(os.path.join(BASE_DIR, "maps"))
@@ -104,6 +150,17 @@ class GuerraAgua4DGame:
 
         if not headless:
             self.sound.start_music()
+
+    def toggle_graphics_profile(self) -> None:
+        """Alterna en tiempo real entre ULTRA / STREAMING y R36_NATIVO."""
+        prof = self.gfx_settings.toggle_profile()
+        self.saves.graphics_profile = prof
+        if self.gl_renderer is not None:
+            self.gl_renderer.rebuild_for_settings()
+        backend = "GL" if self.gl_renderer is not None else "CPU"
+        self.camera.banner_text = f"GRÁFICOS: {prof} [{backend}]"
+        self.camera.banner_timer = 2.2
+        self.sound.play("camera")
 
     def _play_and_sync_sfx(self, name: str) -> None:
         self.sound.play(name)
@@ -211,6 +268,9 @@ class GuerraAgua4DGame:
                 if ev.key == pygame.K_n:
                     self.saves.sfx_on = self.sound.toggle_sfx()
                     continue
+                if ev.key == pygame.K_F2:
+                    self.toggle_graphics_profile()
+                    continue
 
                 if self.state == self.STATE_TITLE:
                     if ev.key in (pygame.K_l, pygame.K_x):
@@ -275,6 +335,8 @@ class GuerraAgua4DGame:
                     elif ev.key == pygame.K_TAB:
                         self.camera.toggle_style()
                         self.sound.play("camera")
+                    elif ev.key == pygame.K_g:
+                        self.toggle_graphics_profile()
                     elif ev.key == pygame.K_r and self.lan_client is None:
                         self._start_round()
                     elif ev.key == pygame.K_q:
@@ -341,6 +403,8 @@ class GuerraAgua4DGame:
                     elif b == 1:
                         self._close_network()
                         self.state = self.STATE_TITLE
+                    elif b == 3:
+                        self.toggle_graphics_profile()
                     elif b == 4:
                         self.camera.cycle(-1)
                     elif b == 5:
@@ -453,13 +517,20 @@ class GuerraAgua4DGame:
             self.lan_host.broadcast_state(self.world, self.state, self.world.map_def.map_id, self.mode_idx)
 
     def render(self) -> None:
-        self.renderer.render_world(self.screen, self.world, self.camera, local_id=self.local_id)
+        if self.gl_renderer is not None:
+            self.hud_surf.fill((0, 0, 0, 0))
+            target_hud = self.hud_surf
+        else:
+            self.renderer.render_world(self.screen, self.world, self.camera, local_id=self.local_id)
+            target_hud = self.screen
+
+        gfx_short = ("ULTRA" if self.gfx_settings.profile == PROFILE_ULTRA else "R36") if self.gl_renderer is not None else "CPU"
 
         if self.state == self.STATE_TITLE:
             md = GAME_MODES[self.mode_idx]
             best_score, best_it = self.saves.get_mode_record(md.mode_id)
             self.hud.draw_title(
-                self.screen,
+                target_hud,
                 self.elapsed,
                 self.world.map_def,
                 self.map_idx,
@@ -480,7 +551,7 @@ class GuerraAgua4DGame:
                 conn_ids = [p.id for p in self.world.players if not p.is_bot] if (self.lan_client and self.lan_client.connected) else []
                 st_txt = self.lan_client.status_text if self.lan_client else "CONECTANDO..."
             self.hud.draw_lobby(
-                self.screen,
+                target_hud,
                 self.elapsed,
                 is_host,
                 ip_txt,
@@ -491,11 +562,40 @@ class GuerraAgua4DGame:
                 GAME_MODES[self.mode_idx],
             )
         else:
-            self.hud.draw_gameplay_hud(self.screen, self.world, self.camera, self.fps_display, local_id=self.local_id)
+            self.hud.draw_gameplay_hud(
+                target_hud,
+                self.world,
+                self.camera,
+                self.fps_display,
+                local_id=self.local_id,
+                gfx_label=gfx_short,
+            )
             if self.state == self.STATE_PAUSED:
-                self.hud.draw_pause(self.screen, self.sound.music_on, self.sound.sfx_on)
+                self.hud.draw_pause(
+                    target_hud,
+                    self.sound.music_on,
+                    self.sound.sfx_on,
+                    gfx_profile=self.gfx_settings.profile,
+                    gl_active=(self.gl_renderer is not None),
+                )
             elif self.state == self.STATE_GAMEOVER:
-                self.hud.draw_gameover(self.screen, self.world, self.elapsed, self.last_new_record)
+                self.hud.draw_gameover(target_hud, self.world, self.elapsed, self.last_new_record)
+
+        if self.gl_renderer is not None:
+            dw, dh = self.display.get_size()
+            side = min(dw, dh)
+            ox = (dw - side) // 2
+            oy = (dh - side) // 2
+            self.gl_renderer.render_frame(
+                self.world,
+                self.camera,
+                hud_surf=self.hud_surf,
+                local_id=self.local_id,
+                target_viewport=(ox, oy, side, side),
+            )
+            if not self.gl_renderer.standalone:
+                pygame.display.flip()
+            return
 
         dw, dh = self.display.get_size()
         if (dw, dh) == (SCREEN_W, SCREEN_H):

@@ -1,18 +1,20 @@
 # Las Traes: Guerra de Agua 4D
 
-Juego 2D/3D de acción, plataformas y estrategia estilo arcade (*Metal Slug* + guerra de agua), construido sobre **un solo mundo 3D unificado `(X, Y, Z)`** en Python + Pygame **100% por CPU** (sin requerir GPU ni OpenGL), optimizado para **R36 Ultra (720×720, 60 FPS)**.
+Juego 2D/3D de acción, plataformas y estrategia estilo arcade (*Metal Slug* + guerra de agua), construido sobre **un solo mundo 3D unificado `(X, Y, Z)`** en **Pygame + ModernGL/OpenGL** (con fallback automático a renderizador CPU si la consola aún no tiene `moderngl`), optimizado para **R36 Ultra (720×720, 60 FPS)** y multijugador Wi-Fi LAN de **2 a 3 consolas**.
 
 ## Características principales
+- **Pipeline gráfico moderno en ModernGL (11 técnicas modulares):** Normal Mapping, Roughness Map + humedad dinámica, Ambient Occlusion, Soft Directional Shadows (PCF), Subsurface Scattering en follaje y chorros/globos de agua, Planar Reflection en charcos con ondas, Water Caustics animadas, Fresnel Rim Light, Volumetric Fog / bruma en aspersores, Emissive Bloom y ACES Filmic Tone Mapping.
+- **Gestor de calidad gráfica en vivo (`F2` o Pausa → `G`/`Y`):** alterna en tiempo real entre **`ULTRA / STREAMING`** (PC / streaming, máxima fidelidad) y **`R36_NATIVO`** (ArkOS / RK3326 Mali-G31 con 1 GB RAM, sustituye Planar Reflection FBO y Volumetric Fog por aproximaciones ligeras en shader).
+- **Multijugador Wi-Fi LAN (2 o 3 R36 Ultra):** autodescubrimiento bidireccional automático (`Broadcast` + `PROBE`) sin configurar IPs. Cada consola elige libremente su propia cámara (`1–8` + `PIXEL ↔ 3D`).
 - **8 cámaras en vivo + switch `PIXEL ↔ 3D`:** `2D SIDE`, `2D TOP`, `2D FPS`, `3D FPS`, `3D TPS`, `3D HIGH`, `3D SIDE` y `8 RTS` sobre exactamente la misma partida en vivo.
-- **20 modos de juego:** Las Traes Clásico, Asalto Búnkeres 0/4, Bomba de Agua, Infección, Congelados, Empapado FFA, Escuadrón RTS, Rey de la Fuente, Francotirador 1 Tiro, Guerra de Globos, Patio Enjabonado, Gravedad Lunar, Tormenta Eléctrica, Jefe Gigante, Fútbol de Agua 3D, Caos de Escopetas, Guerra Tanque H2O-001, Oleadas, Escondite 3D y Torneo Mix.
-- **4 mapas modulares JSON:** Patio Escolar, Parque Acuático, Azotea Atardecer y Playa y Muelle (más herramienta para importar fotos de tu escuela).
-- **Combate y estrategia:** 4 Búnkeres destructibles, rescate de aliados `POW`, armas pesadas (`[H]` Manguera, `[S]` Escopeta de 5 chorros), Globos explosivos, Toalla botiquín, Tanque manejable `H2O-001`, y reclutamiento de aliados/torretas en `8 RTS`.
-- **Guardado persistente:** récords `HI-SCORE` y mejor tiempo `IT` por modo guardados en `save_data.json`.
+- **20 modos de juego y 4 mapas JSON:** Patio Escolar, Parque Acuático, Azotea Atardecer y Playa y Muelle (con árboles 3D, búnkeres destructibles 0/4, aliados `POW`, armas `H`/`S`, Tanque `H2O-001` y escuadrón RTS).
+- **Guardado persistente:** récords `HI-SCORE`, mejor tiempo `IT` y perfil gráfico en `save_data.json`.
 
-## Cómo instalar en tu R36 Ultra (ArkOS, microSD 32 GB)
+## Cómo instalar en tus R36 Ultra (ArkOS, microSD 32 GB)
 1. Copia la carpeta `guerra_agua_4d/` dentro de `/roms/ports/` (o `/roms2/ports/` si usas segunda microSD).
 2. Copia `Guerra_de_Agua_4D.sh` junto a la carpeta en `/roms/ports/` y dale permiso de ejecución (`chmod +x Guerra_de_Agua_4D.sh`).
-3. En EmulationStation entra a **Ports → Guerra de Agua 4D**.
+3. *(Opcional para shaders OpenGL nativos)* Instala `moderngl` y `numpy` (`pip3 install moderngl numpy`); si no están instalados, el juego arranca automáticamente con el motor CPU de 60 FPS sin fallar.
+4. En EmulationStation entra a **Ports → Guerra de Agua 4D**. Para jugar con 2 o 3 R36 Ultra en el mismo Wi-Fi, una consola elige **CREAR SALA WIFI (HOST)** y las otras eligen **UNIRSE POR WIFI**.
 
 ## Cómo probar en Termux (Android)
 1. Instala la app Android **Termux:X11** (`termux-x11-default-release.apk`).

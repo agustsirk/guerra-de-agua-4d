@@ -38,6 +38,18 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
+def get_broadcast_targets(local_ip: str) -> List[str]:
+    """Devuelve direcciones broadcast (global + subred /24 + loopback) para routers domésticos."""
+    targets = ["255.255.255.255"]
+    parts = local_ip.split(".")
+    if len(parts) == 4 and local_ip != "127.0.0.1":
+        subnet_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+        if subnet_bcast not in targets:
+            targets.append(subnet_bcast)
+    targets.append("127.0.0.1")
+    return targets
+
+
 def pack_command(cmd: PlayerCommand, seq: int, rts_act: Optional[dict] = None) -> bytes:
     payload: Dict[str, Any] = {
         "t": "CMD",
@@ -246,19 +258,22 @@ class LanHost:
         """Recibe peticiones JOIN y comandos CMD de las otras R36 Ultra, y anuncia la sala por broadcast."""
         now = time.monotonic()
 
-        # 1. Anunciar sala LAN cada 0.45s (en lobby o partida)
+        beacon_obj = {
+            "t": "BEACON",
+            "m": PROTO_MAGIC,
+            "ip": self.local_ip,
+            "port": self.game_port,
+            "map": map_name,
+            "mode": mode_name,
+            "st": state_name,
+            "n": 1 + len(self.clients),
+        }
+
+        # 1. Anunciar sala LAN cada 0.45s (global + subred /24 + loopback)
         if now - self._last_beacon >= 0.45:
             self._last_beacon = now
-            beacon = json.dumps({
-                "m": PROTO_MAGIC,
-                "ip": self.local_ip,
-                "port": self.game_port,
-                "map": map_name,
-                "mode": mode_name,
-                "st": state_name,
-                "n": 1 + len(self.clients),
-            }, separators=(",", ":")).encode("utf-8")
-            for bcast in ("255.255.255.255", "127.0.0.1"):
+            beacon = json.dumps(beacon_obj, separators=(",", ":")).encode("utf-8")
+            for bcast in get_broadcast_targets(self.local_ip):
                 try:
                     self.sock.sendto(beacon, (bcast, self.disc_port))
                 except Exception:
@@ -279,7 +294,9 @@ class LanHost:
                 continue
 
             mtype = msg.get("t")
-            if mtype == "JOIN":
+            if mtype == "PROBE" and msg.get("m") == PROTO_MAGIC:
+                self._send_json(addr, beacon_obj)
+            elif mtype == "JOIN":
                 if addr not in self.clients:
                     slot = self._free_slot()
                     if slot is None:
@@ -388,7 +405,9 @@ class LanClient:
         self.disc_sock.setblocking(False)
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.setblocking(False)
+        self.local_ip = get_local_ip()
 
         self.host_addr: Optional[Tuple[str, int]] = None
         self.host_info: Dict[str, Any] = {}
@@ -397,6 +416,7 @@ class LanClient:
         self.status_text = "BUSCANDO SALA WIFI EN TU RED..."
         self._seq = 0
         self._last_join_try = 0.0
+        self._last_probe_try = 0.0
         self._last_rx = time.monotonic()
         self.latest_snap: Optional[dict] = None
 
@@ -416,8 +436,17 @@ class LanClient:
     def poll(self) -> Optional[dict]:
         now = time.monotonic()
 
-        # 1. Si aún no tenemos Host, escuchar beacons broadcast en el Wi-Fi
+        # 1. Si aún no tenemos Host, escuchar beacons broadcast y emitir PROBE activo
         if not self.connected:
+            if self.host_addr is None and (now - self._last_probe_try >= 0.70):
+                self._last_probe_try = now
+                probe = json.dumps({"t": "PROBE", "m": PROTO_MAGIC}, separators=(",", ":")).encode("utf-8")
+                for bcast in get_broadcast_targets(self.local_ip):
+                    try:
+                        self.sock.sendto(probe, (bcast, GAME_PORT))
+                    except Exception:
+                        pass
+
             while True:
                 try:
                     raw, addr = self.disc_sock.recvfrom(2048)
@@ -440,11 +469,11 @@ class LanClient:
                 self._last_join_try = now
                 self._send_join()
 
-        # 2. Leer paquetes del Host (WELCOME o SNAP)
+        # 2. Leer paquetes del Host (BEACON, WELCOME o SNAP)
         latest = None
         while True:
             try:
-                raw, _addr = self.sock.recvfrom(16384)
+                raw, addr = self.sock.recvfrom(16384)
             except BlockingIOError:
                 break
             except Exception:
@@ -455,7 +484,14 @@ class LanClient:
                 continue
             self._last_rx = now
             mtype = msg.get("t")
-            if mtype == "WELCOME":
+            if mtype == "BEACON" and msg.get("m") == PROTO_MAGIC and not self.connected:
+                hip = addr[0] if addr[0] not in ("0.0.0.0", "") else msg.get("ip", addr[0])
+                hport = int(msg.get("port", GAME_PORT))
+                self.host_addr = (hip, hport)
+                self.host_info = msg
+                self.status_text = f"SALA ENCONTRADA ({hip}) — ENTRANDO..."
+                self._send_join()
+            elif mtype == "WELCOME":
                 self.player_id = int(msg["pid"])
                 self.connected = True
                 self.status_text = f"CONECTADO COMO {self.player_id + 1}P ({self.host_addr[0]})"

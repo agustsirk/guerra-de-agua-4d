@@ -106,3 +106,12 @@ class SaveManager:
     def sfx_on(self, val: bool) -> None:
         self.data["settings"]["sfx_on"] = bool(val)
         self.save()
+
+    @property
+    def graphics_profile(self) -> str:
+        return str(self.data["settings"].get("graphics_profile", ""))
+
+    @graphics_profile.setter
+    def graphics_profile(self, val: str) -> None:
+        self.data["settings"]["graphics_profile"] = str(val)
+        self.save()
